@@ -30,12 +30,13 @@ Then:
     bin/bridge                    # add --verbose to watch it work; --help for the rest
 
 On the Newton, install `newton/build/MessagePlay.pkg` (built by `newton/build.sh`), open
-MessagePlay, tap Settings, and write the address of the computer running the bridge. The
+MessagePlay, tap Menu and then Settings, and write the address of the computer running the
+bridge. The
 app connects when the slip closes, and from then on whenever it is opened; if the
 connection drops it tries again every five seconds. It needs Newton Internet Enabler and
 a working internet setup.
 
-Settings also has the sound format:
+Settings has "Keep a log" (off unless ticked; Menu, Log shows it) and the sound format:
 
 | Format | Bytes a second | |
 | --- | --- | --- |

@@ -29,6 +29,8 @@ goes over the wire.
   a method `ConnectButton` and a view declared `connectButton` are the same slot. Naming
   one over the other gives -48411 when the view is next touched. Views here end in
   `View` or `Control`.
+- For a menu use `view:PopupMenu(items, {left, top, callbackContext})`, its place counted
+  from the view's own corner. `protoPopupButton` and `DoPopup` both gave -48411 here.
 - A script in a child view calls the app's methods as `base:Method()`; `:Method()` runs
   with the child as `self`.
 - Sound frames: 16-bit needs `dataType: 2` (k16Bit) and `compressionType: 6`

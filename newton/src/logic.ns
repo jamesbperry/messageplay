@@ -21,6 +21,10 @@ MPLogic := {
 	],
 
 
+	// A saved choice of format as one there is: an older version had more of them.
+	FormatIndex: func(index)
+		if IsInteger(index) and index >= 0 and index < Length(formats) then index else 0,
+
 	FormatAt: func(index)
 		if index and index >= 0 and index < Length(formats) then formats[index] else formats[0],
 

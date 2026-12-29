@@ -4,7 +4,8 @@
 
 kAppName := "MessagePlay:TRH";
 kAppSymbol := '|MessagePlay:TRH|;
-kAppLabel := "MessagePlay";
+// Under the icon in Extras: on two lines, as one it is cut in an odd place.
+kAppLabel := "Message\nPlay";
 
 constant kPrefsSymbol := '|MessagePlay:TRH|;
 constant kPowerSymbol := '|MessagePlay:TRH|;
@@ -57,11 +58,12 @@ settingsSlip := {
 	begin
 		local b := GetAppParams();
 		local left := b.appAreaLeft + (b.appAreaWidth - 264) div 2;
-		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 178};
+		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 198};
 		self.fFormat := fApp.fPrefs.format;
 	end,
 	viewQuitScript: func()
 	begin
+		fApp:SetLogging(setLog.viewValue);
 		fApp:SavePrefs(setHost.entryLine.text, setPort.entryLine.text, fFormat);
 		nil;
 	end,
@@ -88,7 +90,7 @@ setFormat := {
 	viewBounds: {left: 8, top: 62, right: 256, bottom: 78},
 	labelCommands: foreach f in MPLogic.formats collect f.label,
 	checkCurrentItem: true,
-	textSetup: func() labelCommands[fApp.fPrefs.format],
+	textSetup: func() labelCommands[fApp.logic:FormatIndex(fApp.fPrefs.format)],
 	labelActionScript: func(index)
 	begin
 		fFormat := index;
@@ -96,11 +98,19 @@ setFormat := {
 	end,
 };
 AddStepForm(settingsSlip, setFormat);
+setLog := {
+	_proto: protoCheckbox,
+	text: "Keep a log",
+	viewBounds: {left: 8, top: 84, right: 256, bottom: 100},
+	viewSetupFormScript: func() self.viewValue := if fApp.fPrefs.log then true else nil,
+};
+AddStepForm(settingsSlip, setLog);
+StepDeclare(settingsSlip, setLog, 'setLog);
 setNote := {
 	_proto: protoStaticText,
 	text: "The address of the computer running the bridge.",
 	viewFont: simpleFont9,
-	viewBounds: {left: 8, top: 84, right: 256, bottom: 96},
+	viewBounds: {left: 8, top: 104, right: 256, bottom: 116},
 };
 AddStepForm(settingsSlip, setNote);
 
@@ -138,6 +148,7 @@ newt.theForm := {
 	fBlocks: 0,
 	fLoadTicks: 0,      // ticks blocks took to come since the screen last said, and how many blocks
 	fLoads: 0,
+	fToldAt: nil,       // when a block was finished with, until the next block comes
 	fGaps: 0,           // times the sound ran out while more was expected
 	fSlip: nil,
 	fLog: nil,
@@ -149,8 +160,11 @@ newt.theForm := {
 			right: b.appAreaLeft + b.appAreaWidth, bottom: b.appAreaTop + b.appAreaHeight};
 		// SyncView sends this again when the screen turns.
 		if fOpen then return nil;
-		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0});
-		if not HasSlot(fPrefs, 'format) or not fPrefs.format then fPrefs.format := 0;
+		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0, log: nil});
+		if not HasSlot(fPrefs, 'log) then fPrefs.log := nil;
+		// Settings' picker shows the label at this index, so it must be one there is.
+		if not HasSlot(fPrefs, 'format) or fPrefs.format <> logic:FormatIndex(fPrefs.format) then
+			fPrefs.format := logic:FormatIndex(fPrefs.format);
 		self.fLog := [];
 		self.fState := 'idle;
 		self.fWanted := nil;
@@ -222,7 +236,7 @@ newt.theForm := {
 		if fState = 'ready then
 			"Choose \"" & (if fName then fName else "Newton") & "\" as the sound output on a Mac, or in the AirPlay list on a phone."
 		else if fState = 'idle and StrLen(fPrefs.host) = 0 then
-			"Tap Settings and write the address of the computer running the MessagePlay bridge."
+			"Tap Menu, then Settings, and write the address of the computer running the MessagePlay bridge."
 		else fDetail,
 
 	StatsText: func()
@@ -259,8 +273,10 @@ newt.theForm := {
 		self:Redraw();
 	end,
 
+	// Kept only when Settings says to: off unless asked for.
 	Log: func(text)
 	begin
+		if not fPrefs or not fPrefs.log then return nil;
 		if Length(fLog) >= 40 then ArrayRemoveCount(fLog, 0, 10);
 		AddArraySlot(fLog, text);
 		nil;
@@ -268,9 +284,21 @@ newt.theForm := {
 
 	LogText: func()
 	begin
+		if not fPrefs.log then return "The log is off. Settings has \"Keep a log\" to turn it on.";
 		local out := "";
 		foreach line in fLog do out := out & line & unicodeCR;
 		if StrLen(out) = 0 then "Nothing has happened yet." else out;
+	end,
+
+	// From the settings slip as it closes: remembered, like the rest.
+	SetLogging: func(on)
+	begin
+		on := if on then true else nil;
+		if on = fPrefs.log then return nil;
+		fPrefs.log := on;
+		EntryChangeXmit(fPrefs, nil);
+		self.fLog := [];
+		nil;
 	end,
 
 	CloseSlip: func()
@@ -498,6 +526,7 @@ newt.theForm := {
 		self.fGaps := 0;
 		self.fLoadTicks := 0;
 		self.fLoads := 0;
+		self.fToldAt := nil;
 		self:SetState('ready, nil);
 		self:ReadBlock();
 		nil;
@@ -530,7 +559,6 @@ newt.theForm := {
 					app:Step(ep, 'ReadFailed, [result]),
 			};
 		end;
-		rec.asked := Ticks();
 		try
 			ep:SetInputSpec(rec.spec);
 		onexception |evt.ex| do begin
@@ -591,9 +619,13 @@ newt.theForm := {
 	GotSound: func(rec, h)
 	begin
 		local samples := logic:Samples(fFormat, h.count);
-		// How long the block took to come, from asking for it: what the screen calls load.
-		self.fLoadTicks := fLoadTicks + Ticks() - rec.asked;
-		self.fLoads := fLoads + 1;
+		// How long the block took to come, from telling the bridge there was room for it:
+		// what the screen calls load.
+		if fToldAt then begin
+			self.fLoadTicks := fLoadTicks + Ticks() - fToldAt;
+			self.fLoads := fLoads + 1;
+			self.fToldAt := nil;
+		end;
 		self.fEnding := h.startNow;
 		if samples > 0 and fFormat.qoa then begin
 			// The package's own decoder: from the block into the frame's 16-bit samples.
@@ -681,7 +713,7 @@ newt.theForm := {
 		local app := self;
 		local wide := format.bits = 16;
 		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen,
-			spec: nil, ep: nil, asked: 0, pcm: nil};
+			spec: nil, ep: nil, pcm: nil};
 		rec.frame := {
 			sndFrameType: 'simpleSound,
 			samples: rec.samples,
@@ -748,6 +780,7 @@ newt.theForm := {
 		end;
 		if not fReading then self:ReadBlock();
 		self.fAcks := fAcks + 1;
+		if not fToldAt then self.fToldAt := Ticks();
 		self:SendAcks();
 		nil;
 	end,
@@ -886,21 +919,29 @@ connectControl := {
 AddStepForm(newt.theForm, connectControl);
 StepDeclare(newt.theForm, connectControl, 'connectControl);
 
-settingsButton := {
+// Settings and the log, out of the way. A text button that pops the list up itself:
+// protoPopupButton fails with -48411 when tapped, built with this toolkit, and so does
+// the older DoPopup.
+menuControl := {
 	_proto: protoTextButton,
-	viewBounds: {left: 102, top: 152, right: 166, bottom: 168},
-	text: "Settings",
-	buttonClickScript: func() base:OpenSettings(),
+	// In the bar along the bottom, at its left after the clock, as a Newton's buttons are.
+	viewBounds: {left: 28, top: -18, right: 76, bottom: -5},
+	viewJustify: vjParentLeftH + vjParentBottomV + vjCenterH + vjCenterV + oneLineOnly,
+	text: "Menu",
+	buttonClickScript: func()
+	begin
+		// Above the button: the place is counted from the button's own corner.
+		:PopupMenu(["Settings", "Log"], {left: 0, top: -34, callbackContext: self});
+		nil;
+	end,
+	pickActionScript: func(index)
+	begin
+		if index = 0 then base:OpenSettings() else base:OpenLog();
+		nil;
+	end,
+	pickCancelledScript: func() nil,
 };
-AddStepForm(newt.theForm, settingsButton);
-
-logButton := {
-	_proto: protoTextButton,
-	viewBounds: {left: 176, top: 152, right: 216, bottom: 168},
-	text: "Log",
-	buttonClickScript: func() base:OpenLog(),
-};
-AddStepForm(newt.theForm, logButton);
+AddStepForm(newt.theForm, menuControl);
 
 statsView := {
 	_proto: protoStaticText,

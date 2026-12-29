@@ -69,13 +69,15 @@ if await "connected:" "$connections"; then pass "the Connect button"; else fail 
 "$newton" ns "begin local p := GetAppPrefs('|MessagePlay:TRH|, {host: \"\", port: 5460, format: 0}); p.host := \"\"; p.port := $port; EntryChangeXmit(p, nil); end"
 "$newton" ns "GetRoot().|MessagePlay:TRH|:Open()"
 sleep 2
-"$newton" tap 133 160          # Settings
+"$newton" tap 52 424           # Menu, in the bar along the bottom
+sleep 1
+"$newton" tap 54 389           # Settings
 sleep 1
 "$newton" tap 200 80           # the address line
 sleep 1
 "$newton" type "127.0.0.1"
 sleep 1
-"$newton" tap 284 169          # the slip's close box
+"$newton" tap 284 189          # the slip's close box
 connections=$((connections + 1))
 # The Internet Enabler's slip may want its Connect tapped: open does that.
 "$newton" open > /dev/null 2>&1 || true

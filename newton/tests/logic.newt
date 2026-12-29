@@ -48,6 +48,10 @@ try
 	call Check with ("hello, lighter", L:Hello(L:FormatAt(1), nil, 6, true), "MPLAY 1 16000 ima 1606 6 1\n");
 	call Check with ("hello, QOA, saying nothing after", L:Hello(L:FormatAt(2), nil, 6, nil), "MPLAY 1 21600 qoa 1656 6 0\n");
 	call Check with ("three formats", Length(L.formats), 3);
+	call Check with ("a saved format", L:FormatIndex(2), 2);
+	call Check with ("one saved by a version with more", L:FormatIndex(6), 0);
+	call Check with ("a negative one", L:FormatIndex(-1), 0);
+	call Check with ("none saved", L:FormatIndex(nil), 0);
 	call Check with ("ADPCM samples", L:Samples(L:FormatAt(0), 2176), 4096);
 	call Check with ("mu-law samples", L:Samples({bits: 8, mulaw: true}, 2992), 2992);
 	call Check with ("QOA samples", L:Samples(L:FormatAt(2), 1648), 4080);
