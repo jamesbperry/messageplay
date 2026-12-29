@@ -15,14 +15,15 @@ MPLogic := {
 	// the steps small where the sound is quiet: half the bytes of 16-bit, and none of
 	// plain 8-bit's hiss.
 	formats: [
-		{label: "Best: 22 kHz, 16-bit", rate: 22026, einstein: 22431, real: 22026.43172, bits: 16, bytes: 8192},
-		{label: "21.6 kHz, 16-bit", rate: 21600, einstein: 21997, real: 21600.0, bits: 16, bytes: 8192},
-		{label: "18 kHz, 16-bit", rate: 18000, einstein: 18331, real: 18000.0, bits: 16, bytes: 6800},
-		{label: "16 kHz, 16-bit", rate: 16000, einstein: 16294, real: 16000.0, bits: 16, bytes: 6000},
-		{label: "21.6 kHz, mu-law", rate: 21600, einstein: 21997, real: 21600.0, bits: 8, mulaw: true, bytes: 4096},
-		{label: "10.8 kHz, 16-bit", rate: 10800, einstein: 10999, real: 10800.0, bits: 16, bytes: 4096},
-		{label: "Lightest: 10.8 kHz, mu-law", rate: 10800, einstein: 10999, real: 10800.0, bits: 8, mulaw: true, bytes: 2048},
+		{label: "Best: 21.6 kHz, ADPCM", rate: 21600, einstein: 21997, real: 21600.0, bits: 4, ima: true, bytes: 2184},
+		{label: "Lighter: 16 kHz, ADPCM", rate: 16000, einstein: 16294, real: 16000.0, bits: 4, ima: true, bytes: 1606},
+		{label: "21.6 kHz, QOA", rate: 21600, einstein: 21997, real: 21600.0, bits: 3, qoa: true, bytes: 1656},
 	],
+
+
+	// A saved choice of format as one there is: an older version had more of them.
+	FormatIndex: func(index)
+		if IsInteger(index) and index >= 0 and index < Length(formats) then index else 0,
 
 	FormatAt: func(index)
 		if index and index >= 0 and index < Length(formats) then formats[index] else formats[0],
@@ -32,12 +33,54 @@ MPLogic := {
 	// whether the app will say when it has finished with each (1) or not (0).
 	Hello: func(format, inEinstein, blocks, acks)
 		"MPLAY 1 " & (if inEinstein then format.einstein else format.rate) & " "
-			& (if format.mulaw then "mu" else format.bits) & " " & format.bytes
+			& (if format.mulaw then "mu" else if format.ima then "ima" else if format.qoa then "qoa" else format.bits) & " " & format.bytes
 			& " " & blocks & " " & (if acks then 1 else 0) & "\n",
+
+	// ADPCM (ima) is 4 bits a sample, in packets of 34 bytes that hold 64 samples: the
+	// Newton's own TIMACodec plays it. A sound frame skips the block's header by starting
+	// some samples in, but the codec starts at the first byte whatever the frame says. So
+	// an ADPCM block has its header last: being less than a packet, the codec leaves it.
+
+	// QOA (qoa) is 3 bits a sample: a block's sound is 16 bytes of where the decoder
+	// starts from, then slices of 8 bytes that hold 20 samples each. The Newton has no
+	// decoder for it, so the package brings one, as machine code (nativeQoa, from
+	// native/qoa.c by way of native.ns), which makes 16-bit samples for the sound frame.
+	qoaScales: [1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048],
+
+	// How many slices count bytes of a QOA block's sound are.
+	Slices: func(count)
+		if count < 24 then 0 else (count - 16) div 8,
+
+	// How many samples count bytes of a block's sound are.
+	Samples: func(format, count)
+		if format.qoa then self:Slices(count) * 20
+		else if format.ima then (count div 34) * 64
+		else if format.bits = 16 then count div 2
+		else count,
+
+	// Where in a block its header is, and where what it holds starts.
+	HeaderAt: func(format)
+		if format.ima then format.bytes - 8 else 0,
+	PayloadAt: func(format)
+		if format.ima then 0 else 8,
+
+	// The sample a block's sound starts at.
+	FirstSample: func(format)
+		if format.ima or format.qoa then 0
+		else if format.bits = 16 then 4
+		else 8,
+
+	// How long a block plays for, and how long blocks took to come on average, from
+	// ticks (sixtieths of a second) summed over count of them.
+	BlockMs: func(format)
+		(self:Samples(format, format.bytes - 8) * 1000) div format.rate,
+	LoadMs: func(ticks, count)
+		if count > 0 then (ticks * 50) div (count * 3) else 0,
 
 	// What to send for count blocks finished with: one letter each.
 	Acks: func(count)
 	begin
+		if count = 1 then return "k";       // nearly always, and nothing new to make
 		local out := "";
 		for i := 1 to count do out := out & "k";
 		out;

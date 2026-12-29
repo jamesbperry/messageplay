@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The whole way through, in the headless Newton: the bridge plays a test tone, the app
 # connects and plays it, and what the Newton's speaker would have given out is checked
-# for the tone, unbroken, in each of the seven sound formats. Then the app is used as a
+# for the tone, unbroken, in each of the three sound formats. Then the app is used as a
 # person uses it, with the pen and the keys.
 #
 # Needs the headless Newton running with its sound going to a file, which this project's
-# newton.sh arranges: bin/newton start. Ends with ALL PASSED; takes about five minutes.
+# newton.sh arranges: bin/newton start. Ends with ALL PASSED; takes about three minutes.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 newton="$here/../bin/newton"
@@ -13,8 +13,8 @@ bridge="$here/../bridge/messageplay_bridge.py"
 home="${NEWTON_HOME:-$HOME/.newton-dev/messageplay}"
 sound="$home/sound.raw"
 port=5461                      # not the usual one: a bridge may be running
-seconds=10
-after=12                       # from the app connecting to the tone: the app has opened by then
+seconds=6
+after=8                        # from the app connecting to the tone: the app has opened by then
 log="$(mktemp "${TMPDIR:-/tmp}/messageplay-bridge.XXXXXX")"
 failed=0
 
@@ -40,7 +40,7 @@ await() {
 # Einstein plays what Newton OS gives it a little fast, and the bridge makes up for
 # that, so the tone comes out at its own pitch.
 connections=0
-for format in 0 1 2 3 4 5 6; do
+for format in 0 1 2; do
     "$newton" bridge 127.0.0.1 "$port" "$format" > /dev/null 2>&1
     connections=$((connections + 1))
     if ! await "connected:" "$connections"; then fail "format $format: the app did not connect"; continue; fi
@@ -69,13 +69,15 @@ if await "connected:" "$connections"; then pass "the Connect button"; else fail 
 "$newton" ns "begin local p := GetAppPrefs('|MessagePlay:TRH|, {host: \"\", port: 5460, format: 0}); p.host := \"\"; p.port := $port; EntryChangeXmit(p, nil); end"
 "$newton" ns "GetRoot().|MessagePlay:TRH|:Open()"
 sleep 2
-"$newton" tap 133 160          # Settings
+"$newton" tap 52 424           # Menu, in the bar along the bottom
+sleep 1
+"$newton" tap 54 389           # Settings
 sleep 1
 "$newton" tap 200 80           # the address line
 sleep 1
 "$newton" type "127.0.0.1"
 sleep 1
-"$newton" tap 284 169          # the slip's close box
+"$newton" tap 284 189          # the slip's close box
 connections=$((connections + 1))
 # The Internet Enabler's slip may want its Connect tapped: open does that.
 "$newton" open > /dev/null 2>&1 || true

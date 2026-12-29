@@ -30,26 +30,27 @@ Then:
     bin/bridge                    # add --verbose to watch it work; --help for the rest
 
 On the Newton, install `newton/build/MessagePlay.pkg` (built by `newton/build.sh`), open
-MessagePlay, tap Settings, and write the address of the computer running the bridge. The
+MessagePlay, tap Menu and then Settings, and write the address of the computer running the
+bridge. The
 app connects when the slip closes, and from then on whenever it is opened; if the
 connection drops it tries again every five seconds. It needs Newton Internet Enabler and
 a working internet setup.
 
-Settings also has the sound format, from best to lightest:
+Settings has "Keep a log" (off unless ticked; Menu, Log shows it) and the sound format:
 
 | Format | Bytes a second | |
 | --- | --- | --- |
-| 22 kHz, 16-bit | 44,000 | the best |
-| 21.6 kHz, 16-bit | 43,200 | 21600 Hz looks to be the speaker's own rate, so Newton OS may have less to do |
-| 18 kHz, 16-bit | 36,000 | a little less treble |
-| 16 kHz, 16-bit | 32,000 | less treble still |
-| 21.6 kHz, mu-law | 21,600 | full treble at half the bytes; a little grain on loud passages, no hiss |
-| 10.8 kHz, 16-bit | 21,600 | clean but dull |
-| 10.8 kHz, mu-law | 10,800 | the lightest |
+| 21.6 kHz, ADPCM | 11,475 | the best: full treble, decoded by the Newton's own codec |
+| 16 kHz, ADPCM | 8,500 | lighter, a little less treble |
+| 21.6 kHz, QOA | 8,760 | full treble in fewer bytes than either; decoded by machine code the app brings |
 
 On the network: the Newton must be able to open a TCP connection to the bridge's port
 5460, so a router or firewall between them needs a rule for it. The sender (Mac, phone)
 must be able to see the bridge's computer in the ordinary AirPlay way.
+
+The QOA format needs the bridge's encoder, which is C (`bridge/qoa_encode.c`): the bridge
+compiles it with `cc` the first time a Newton asks for QOA, and turns that Newton away,
+saying why, if it cannot.
 
 ## Trying it without AirPlay
 
@@ -58,13 +59,14 @@ must be able to see the bridge's computer in the ordinary AirPlay way.
 
 ## Developing
 
-    newton/build.sh               # src/*.ns -> build/MessagePlay.pkg
+    newton/build.sh               # src/*.ns -> build/MessagePlay.pkg, and a copy in ~/Newton
+    newton/native-build.sh        # native/qoa.c -> src/native.ns; only after changing the C
     newton/test.sh                # the app's logic, in newt64; prints ALL PASSED
     python3 bridge/test_bridge.py # the bridge
     bin/newton start              # a headless Newton (Einstein), its sound going to a file
     bin/newton app                # build, install and open the app in it
     bin/newton bridge 127.0.0.1   # set the bridge's address and open the app
-    newton/test-emulator.sh       # tone through bridge and app, checked in what the Newton played
+    newton/test-emulator.sh       # 90 seconds: tone through bridge and app, checked in what the Newton played
 
 `bin/newton` and the build come from [optickit](../optickit); see `CLAUDE.md` for what
 they need. `PROTOCOL.md` describes what the bridge and the app say to each other.
@@ -72,17 +74,19 @@ they need. `PROTOCOL.md` describes what the bridge and the app say to each other
 ## What is known to work, and what is not
 
 Tested in the Einstein emulator only, with a real AirPlay sender (pyatv) and with test
-tones: all seven formats play unbroken, a flush drops what is queued, titles show,
-and the app reconnects by itself. On a real MessagePad, 22 kHz 16-bit turned out to be
-just more than it keeps up with, which is what the formats between are for. Things to
-watch for there:
+tones: all three formats play unbroken, a flush drops what is queued, titles show,
+and the app reconnects by itself. On a real MessagePad, plain 16-bit sound at 22 kHz
+(44,000 bytes a second) was just more than it kept up with, and plain 8-bit hissed; the
+formats above replace both, and have been heard only in the emulator, which runs Newton
+OS's own codec and rate conversion but not a Newton's sound hardware. Things to watch for:
 
 - The speaker's true sample rate. The bridge measures how fast the Newton takes sound and
   bends the rate to match (up to 3% either way), so a small difference is absorbed.
-- Whether the processor keeps up with 16-bit at 22 kHz over a wireless card; if "gaps"
+- While sound plays, the app's screen says how long a block takes to load against how
+  long it plays for ("load 60 of 189 ms"). Load near the block's length means the network
+  cannot carry that format; choose one with fewer bytes.
+- Whether the processor keeps up over a wireless card; if "gaps"
   on the app's screen counts up, choose a lighter format.
-- The formats other than 22 kHz 16-bit have only been heard in the emulator, which runs
-  Newton OS's own rate conversion and mu-law decoding but not a Newton's sound hardware.
 - In the emulator, when the Newton is very busy (alerts, slips opening), the connection
   can stall and drop, and the app reconnects after five seconds. The trace shows Newton
   OS discarding segments it was given, and the emulator's TCP never sending them again. A

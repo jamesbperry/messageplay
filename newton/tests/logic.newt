@@ -43,26 +43,48 @@ try
 	call Check with ("port zero", L:ParsePort("0"), nil);
 
 	// The hello
-	call Check with ("hello", L:Hello(L:FormatAt(0), nil, 6, true), "MPLAY 1 22026 16 8192 6 1\n");
-	call Check with ("hello in Einstein", L:Hello(L:FormatAt(0), true, 6, true), "MPLAY 1 22431 16 8192 6 1\n");
-	call Check with ("hello, lightest, saying nothing after", L:Hello(L:FormatAt(6), nil, 6, nil), "MPLAY 1 10800 mu 2048 6 0\n");
-	call Check with ("hello, 16 kHz", L:Hello(L:FormatAt(3), nil, 6, true), "MPLAY 1 16000 16 6000 6 1\n");
-	call Check with ("hello, mu-law in Einstein", L:Hello(L:FormatAt(4), true, 6, true), "MPLAY 1 21997 mu 4096 6 1\n");
-	call Check with ("seven formats", Length(L.formats), 7);
-	call Check with ("a format that is not there", L:FormatAt(7).bits, 16);
-	call Check with ("no format", L:FormatAt(nil).bytes, 8192);
+	call Check with ("hello", L:Hello(L:FormatAt(0), nil, 6, true), "MPLAY 1 21600 ima 2184 6 1\n");
+	call Check with ("hello in Einstein", L:Hello(L:FormatAt(0), true, 6, true), "MPLAY 1 21997 ima 2184 6 1\n");
+	call Check with ("hello, lighter", L:Hello(L:FormatAt(1), nil, 6, true), "MPLAY 1 16000 ima 1606 6 1\n");
+	call Check with ("hello, QOA, saying nothing after", L:Hello(L:FormatAt(2), nil, 6, nil), "MPLAY 1 21600 qoa 1656 6 0\n");
+	call Check with ("three formats", Length(L.formats), 3);
+	call Check with ("a saved format", L:FormatIndex(2), 2);
+	call Check with ("one saved by a version with more", L:FormatIndex(6), 0);
+	call Check with ("a negative one", L:FormatIndex(-1), 0);
+	call Check with ("none saved", L:FormatIndex(nil), 0);
+	call Check with ("ADPCM samples", L:Samples(L:FormatAt(0), 2176), 4096);
+	call Check with ("mu-law samples", L:Samples({bits: 8, mulaw: true}, 2992), 2992);
+	call Check with ("QOA samples", L:Samples(L:FormatAt(2), 1648), 4080);
+	call Check with ("QOA samples of a short block", L:Samples(L:FormatAt(2), 40), 60);
+	call Check with ("QOA with no slice", L:Samples(L:FormatAt(2), 16), 0);
+	call Check with ("QOA with nothing", L:Slices(0), 0);
+	call Check with ("QOA scales", Length(L.qoaScales), 16);
+	call Check with ("16-bit samples", L:Samples({bits: 16}, 100), 50);
+	call Check with ("ADPCM's header is last", L:HeaderAt(L:FormatAt(1)), 1598);
+	call Check with ("QOA's is first", L:HeaderAt(L:FormatAt(2)), 0);
+	call Check with ("ADPCM's payload is first", L:PayloadAt(L:FormatAt(0)), 0);
+	call Check with ("QOA's follows its header", L:PayloadAt(L:FormatAt(2)), 8);
+	call Check with ("a format that is not there", L:FormatAt(99).bits, 4);
+	call Check with ("no format", L:FormatAt(nil).bytes, 2184);
 	call Check with ("acks", L:Acks(3), "kkk");
 	call Check with ("no acks", L:Acks(0), "");
+	call Check with ("one ack", L:Acks(1), "k");
+	call Check with ("an ADPCM block's length", L:BlockMs(L:FormatAt(0)), 189);
+	call Check with ("a QOA block's length", L:BlockMs(L:FormatAt(2)), 188);
+	call Check with ("load", L:LoadMs(96, 16), 100);
+	call Check with ("no loads", L:LoadMs(0, 0), 0);
 
 	// Every format's block lasts about as long: (bytes - 8) / (bits / 8) / rate
 	foreach f in L.formats do begin
-		local ms := ((f.bytes - 8) div (f.bits div 8)) * 1000 div f.rate;
+		local ms := (L:Samples(f, f.bytes) - L:FirstSample(f)) * 1000 div f.rate;
 		call Check with ("a block of " & f.label & " in ms", ms >= 180 and ms <= 190, true);
 		call Check with ("a block of " & f.label & " is even", f.bytes mod 2, 0);
 		call Check with (f.label & ": mu-law is 8 bits", not f.mulaw or f.bits = 8, true);
+		call Check with (f.label & ": the label fits", StrLen(f.label) <= 28, true);
 	end;
 
 	// Headers
+	call Check with ("an ADPCM block is whole packets", (L:FormatAt(0).bytes - 8) mod 34 + (L:FormatAt(1).bytes - 8) mod 34, 0);
 	call Check with ("sound", L:Header(77, 1, 31, 248, 0, 8192).count, 8184);
 	call Check with ("sound's type", L:Header(77, 1, 31, 248, 0, 8192).type, 1);
 	call Check with ("not the last", L:Header(77, 1, 31, 248, 0, 8192).startNow, nil);

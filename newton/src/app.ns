@@ -4,7 +4,8 @@
 
 kAppName := "MessagePlay:TRH";
 kAppSymbol := '|MessagePlay:TRH|;
-kAppLabel := "MessagePlay";
+// Under the icon in Extras: on two lines, as one it is cut in an odd place.
+kAppLabel := "Message\nPlay";
 
 constant kPrefsSymbol := '|MessagePlay:TRH|;
 constant kPowerSymbol := '|MessagePlay:TRH|;
@@ -57,11 +58,12 @@ settingsSlip := {
 	begin
 		local b := GetAppParams();
 		local left := b.appAreaLeft + (b.appAreaWidth - 264) div 2;
-		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 178};
+		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 198};
 		self.fFormat := fApp.fPrefs.format;
 	end,
 	viewQuitScript: func()
 	begin
+		fApp:SetLogging(setLog.viewValue);
 		fApp:SavePrefs(setHost.entryLine.text, setPort.entryLine.text, fFormat);
 		nil;
 	end,
@@ -88,7 +90,7 @@ setFormat := {
 	viewBounds: {left: 8, top: 62, right: 256, bottom: 78},
 	labelCommands: foreach f in MPLogic.formats collect f.label,
 	checkCurrentItem: true,
-	textSetup: func() labelCommands[fApp.fPrefs.format],
+	textSetup: func() labelCommands[fApp.logic:FormatIndex(fApp.fPrefs.format)],
 	labelActionScript: func(index)
 	begin
 		fFormat := index;
@@ -96,11 +98,19 @@ setFormat := {
 	end,
 };
 AddStepForm(settingsSlip, setFormat);
+setLog := {
+	_proto: protoCheckbox,
+	text: "Keep a log",
+	viewBounds: {left: 8, top: 84, right: 256, bottom: 100},
+	viewSetupFormScript: func() self.viewValue := if fApp.fPrefs.log then true else nil,
+};
+AddStepForm(settingsSlip, setLog);
+StepDeclare(settingsSlip, setLog, 'setLog);
 setNote := {
 	_proto: protoStaticText,
 	text: "The address of the computer running the bridge.",
 	viewFont: simpleFont9,
-	viewBounds: {left: 8, top: 84, right: 256, bottom: 96},
+	viewBounds: {left: 8, top: 104, right: 256, bottom: 116},
 };
 AddStepForm(settingsSlip, setNote);
 
@@ -136,6 +146,9 @@ newt.theForm := {
 	fSending: nil,      // true while those are on their way
 	fInInput: nil,      // true inside the endpoint's input script, where nothing may be sent
 	fBlocks: 0,
+	fLoadTicks: 0,      // ticks blocks took to come since the screen last said, and how many blocks
+	fLoads: 0,
+	fToldAt: nil,       // when a block was finished with, until the next block comes
 	fGaps: 0,           // times the sound ran out while more was expected
 	fSlip: nil,
 	fLog: nil,
@@ -147,8 +160,11 @@ newt.theForm := {
 			right: b.appAreaLeft + b.appAreaWidth, bottom: b.appAreaTop + b.appAreaHeight};
 		// SyncView sends this again when the screen turns.
 		if fOpen then return nil;
-		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0});
-		if not HasSlot(fPrefs, 'format) or not fPrefs.format then fPrefs.format := 0;
+		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0, log: nil});
+		if not HasSlot(fPrefs, 'log) then fPrefs.log := nil;
+		// Settings' picker shows the label at this index, so it must be one there is.
+		if not HasSlot(fPrefs, 'format) or fPrefs.format <> logic:FormatIndex(fPrefs.format) then
+			fPrefs.format := logic:FormatIndex(fPrefs.format);
 		self.fLog := [];
 		self.fState := 'idle;
 		self.fWanted := nil;
@@ -220,12 +236,22 @@ newt.theForm := {
 		if fState = 'ready then
 			"Choose \"" & (if fName then fName else "Newton") & "\" as the sound output on a Mac, or in the AirPlay list on a phone."
 		else if fState = 'idle and StrLen(fPrefs.host) = 0 then
-			"Tap Settings and write the address of the computer running the MessagePlay bridge."
+			"Tap Menu, then Settings, and write the address of the computer running the MessagePlay bridge."
 		else fDetail,
 
 	StatsText: func()
 		if fState = 'idle or fState = 'connecting then ""
-		else fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps & ".",
+		else begin
+			// A block must load in less time than it plays for, with room to spare.
+			local text := fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps;
+			if fLoads > 0 then begin
+				text := text & ", load " & logic:LoadMs(fLoadTicks, fLoads) & " of "
+					& logic:BlockMs(fFormat) & " ms";
+				self.fLoadTicks := 0;
+				self.fLoads := 0;
+			end;
+			text & ".";
+		end,
 
 	Redraw: func()
 	begin
@@ -247,8 +273,10 @@ newt.theForm := {
 		self:Redraw();
 	end,
 
+	// Kept only when Settings says to: off unless asked for.
 	Log: func(text)
 	begin
+		if not fPrefs or not fPrefs.log then return nil;
 		if Length(fLog) >= 40 then ArrayRemoveCount(fLog, 0, 10);
 		AddArraySlot(fLog, text);
 		nil;
@@ -256,9 +284,21 @@ newt.theForm := {
 
 	LogText: func()
 	begin
+		if not fPrefs.log then return "The log is off. Settings has \"Keep a log\" to turn it on.";
 		local out := "";
 		foreach line in fLog do out := out & line & unicodeCR;
 		if StrLen(out) = 0 then "Nothing has happened yet." else out;
+	end,
+
+	// From the settings slip as it closes: remembered, like the rest.
+	SetLogging: func(on)
+	begin
+		on := if on then true else nil;
+		if on = fPrefs.log then return nil;
+		fPrefs.log := on;
+		EntryChangeXmit(fPrefs, nil);
+		self.fLog := [];
+		nil;
 	end,
 
 	CloseSlip: func()
@@ -484,6 +524,9 @@ newt.theForm := {
 		end;
 		self.fBlocks := 0;
 		self.fGaps := 0;
+		self.fLoadTicks := 0;
+		self.fLoads := 0;
+		self.fToldAt := nil;
 		self:SetState('ready, nil);
 		self:ReadBlock();
 		nil;
@@ -501,8 +544,11 @@ newt.theForm := {
 		local app := self;
 		local ep := fEndpoint;
 		self.fReading := rec;
-		try
-			ep:SetInputSpec({
+		// Each block keeps its own input spec, made once: nothing new for the Newton to
+		// make, and later sweep up, as each block comes.
+		if rec.ep <> ep then begin
+			rec.ep := ep;
+			rec.spec := {
 				form: 'binary,
 				target: {data: rec.samples, offset: 0},
 				termination: {byteCount: fFormat.bytes},
@@ -511,7 +557,10 @@ newt.theForm := {
 					app:Step(ep, 'GotBlock, [rec]),
 				CompletionScript: func(endpoint, options, result)
 					app:Step(ep, 'ReadFailed, [result]),
-			});
+			};
+		end;
+		try
+			ep:SetInputSpec(rec.spec);
 		onexception |evt.ex| do begin
 			self.fReading := nil;
 			AddDeferredSend(self, 'NetError, [self:ExceptionCode(CurrentException())]);
@@ -542,10 +591,11 @@ newt.theForm := {
 	TakeBlock: func(rec)
 	begin
 		local d := rec.samples;
-		local h := logic:Header(ExtractByte(d, 0), ExtractByte(d, 1), ExtractByte(d, 2), ExtractByte(d, 3),
-			ExtractByte(d, 4), fFormat.bytes);
+		local at := logic:HeaderAt(fFormat);
+		local h := logic:Header(ExtractByte(d, at), ExtractByte(d, at + 1), ExtractByte(d, at + 2), ExtractByte(d, at + 3),
+			ExtractByte(d, at + 4), fFormat.bytes);
 		if not h then begin
-			self:Log("Not a block: " & ExtractByte(d, 0) & " " & ExtractByte(d, 1) & " " & ExtractByte(d, 2) & " " & ExtractByte(d, 3));
+			self:Log("Not a block: " & ExtractByte(d, at) & " " & ExtractByte(d, at + 1) & " " & ExtractByte(d, at + 2) & " " & ExtractByte(d, at + 3));
 			fEndpoint:SetInputSpec(nil);
 			AddDeferredSend(self, 'NetError, [-2]);
 			return nil;
@@ -568,8 +618,25 @@ newt.theForm := {
 
 	GotSound: func(rec, h)
 	begin
-		local samples := if fFormat.bits = 16 then h.count div 2 else h.count;
+		local samples := logic:Samples(fFormat, h.count);
+		// How long the block took to come, from telling the bridge there was room for it:
+		// what the screen calls load.
+		if fToldAt then begin
+			self.fLoadTicks := fLoadTicks + Ticks() - fToldAt;
+			self.fLoads := fLoads + 1;
+			self.fToldAt := nil;
+		end;
 		self.fEnding := h.startNow;
+		if samples > 0 and fFormat.qoa then begin
+			// The package's own decoder: from the block into the frame's 16-bit samples.
+			local made := logic:nativeQoa(rec.samples, kHeaderBytes, logic:Slices(h.count), logic.qoaScales, rec.pcm);
+			if made <> samples then begin
+				self:Log("The QOA decoder made " & (if made then made else "no") & " samples of " & samples);
+				fEndpoint:SetInputSpec(nil);
+				AddDeferredSend(self, 'NetError, [-2]);
+				return nil;
+			end;
+		end;
 		if samples > 0 then begin
 			rec.frame.count := samples;
 			rec.busy := true;
@@ -589,8 +656,9 @@ newt.theForm := {
 	// The title, a zero byte, the artist, a zero byte.
 	GotText: func(d)
 	begin
-		self.fTitle := ExtractCString(d, kHeaderBytes);
-		self.fArtist := ExtractCString(d, kHeaderBytes + StrLen(fTitle) + 1);
+		local at := logic:PayloadAt(fFormat);
+		self.fTitle := ExtractCString(d, at);
+		self.fArtist := ExtractCString(d, at + StrLen(fTitle) + 1);
 		self:Log("Now: " & fTitle & " / " & fArtist);
 		if fState = 'playing then self:Redraw();
 		nil;
@@ -600,7 +668,7 @@ newt.theForm := {
 	GotIdle: func(d, h)
 	begin
 		if h.count > 0 then begin
-			local name := ExtractCString(d, kHeaderBytes);
+			local name := ExtractCString(d, logic:PayloadAt(fFormat));
 			if not fName or not StrEqual(name, fName) then begin
 				self.fName := name;
 				if fState = 'ready then self:Redraw();
@@ -644,7 +712,8 @@ newt.theForm := {
 	begin
 		local app := self;
 		local wide := format.bits = 16;
-		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen};
+		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen,
+			spec: nil, ep: nil, pcm: nil};
 		rec.frame := {
 			sndFrameType: 'simpleSound,
 			samples: rec.samples,
@@ -652,10 +721,26 @@ newt.theForm := {
 			// 6 is kSampleLinear, 1 kSampleMuLaw, 0 kSampleStandard (8-bit, unsigned)
 			compressionType: if wide then 6 else if format.mulaw then 1 else 0,
 			dataType: if wide then k16Bit else k8Bit,
-			start: if wide then kHeaderBytes div 2 else kHeaderBytes,   // past the header
+			start: logic:FirstSample(format),   // past the header
 			count: 0,
 			callback: func(state, result) app:BlockDone(rec, state, result),
 		};
+		if format.qoa then begin
+			// Decoded into a binary of its own, which is what the frame plays.
+			rec.pcm := MakeBinary(logic:Samples(format, format.bytes - kHeaderBytes) * 2, 'samples);
+			rec.frame.samples := rec.pcm;
+			rec.frame.compressionType := 6;
+			rec.frame.dataType := k16Bit;
+		end;
+		if format.ima then begin
+			// As the ROM's own frames for the codec have it (its recording qualities).
+			rec.frame.sndFrameType := 'codec;
+			rec.frame.codecName := "TIMACodec";
+			rec.frame.bufferSize := 10240;
+			rec.frame.bufferCount := 4;
+			rec.frame.compressionType := 6;
+			rec.frame.dataType := k16Bit;
+		end;
 		rec;
 	end,
 
@@ -695,6 +780,7 @@ newt.theForm := {
 		end;
 		if not fReading then self:ReadBlock();
 		self.fAcks := fAcks + 1;
+		if not fToldAt then self.fToldAt := Ticks();
 		self:SendAcks();
 		nil;
 	end,
@@ -833,21 +919,29 @@ connectControl := {
 AddStepForm(newt.theForm, connectControl);
 StepDeclare(newt.theForm, connectControl, 'connectControl);
 
-settingsButton := {
+// Settings and the log, out of the way. A text button that pops the list up itself:
+// protoPopupButton fails with -48411 when tapped, built with this toolkit, and so does
+// the older DoPopup.
+menuControl := {
 	_proto: protoTextButton,
-	viewBounds: {left: 102, top: 152, right: 166, bottom: 168},
-	text: "Settings",
-	buttonClickScript: func() base:OpenSettings(),
+	// In the bar along the bottom, at its left after the clock, as a Newton's buttons are.
+	viewBounds: {left: 28, top: -18, right: 76, bottom: -5},
+	viewJustify: vjParentLeftH + vjParentBottomV + vjCenterH + vjCenterV + oneLineOnly,
+	text: "Menu",
+	buttonClickScript: func()
+	begin
+		// Above the button: the place is counted from the button's own corner.
+		:PopupMenu(["Settings", "Log"], {left: 0, top: -34, callbackContext: self});
+		nil;
+	end,
+	pickActionScript: func(index)
+	begin
+		if index = 0 then base:OpenSettings() else base:OpenLog();
+		nil;
+	end,
+	pickCancelledScript: func() nil,
 };
-AddStepForm(newt.theForm, settingsButton);
-
-logButton := {
-	_proto: protoTextButton,
-	viewBounds: {left: 176, top: 152, right: 216, bottom: 168},
-	text: "Log",
-	buttonClickScript: func() base:OpenLog(),
-};
-AddStepForm(newt.theForm, logButton);
+AddStepForm(newt.theForm, menuControl);
 
 statsView := {
 	_proto: protoStaticText,

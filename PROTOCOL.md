@@ -13,15 +13,14 @@ One line of ASCII, ending in a newline:
 | --- | --- |
 | `1` | the version |
 | `rate` | samples a second the Newton will play, 8000 to 24000. 22026 and 11013 stand for the Newton's true rates, 22026.43172 and 11013.21586. In the Einstein emulator the app says 22431 or 11215, which is how fast that emulator really takes them. |
-| `bits` | `16` (signed, high byte first), `mu` (8-bit G.711 mu-law, silence is 255) or `8` (unsigned, silence is 128) |
+| `bits` | `16` (signed, high byte first), `mu` (8-bit G.711 mu-law, silence is 255), `ima` (IMA ADPCM, below), `qoa` (QOA, below) or `8` (unsigned, silence is 128) |
 | `blockBytes` | the size of every block the bridge is to send, 256 to 16384, header and all |
 | `poolBlocks` | how many blocks the Newton can hold, 2 to 64 |
 | `acks` | 1 if the Newton will say when it has finished with each block, 0 if not |
 
-The app's formats: `22026 16 8192`, `21600 16 8192`, `18000 16 6800`, `16000 16 6000`,
-`21600 mu 4096`, `10800 16 4096`, `10800 mu 2048`: each block about 185 ms of sound. It
-holds 6 blocks and starts playing when 5 are queued. The app no longer asks for plain
-8-bit, which hisses; the bridge still serves it.
+The app's formats: `21600 ima 2184`, `16000 ima 1606`, `21600 qoa 1656`: each block about
+188 ms of sound. It holds 6 blocks and starts playing when 5 are queued. The bridge also
+serves `16`, `mu` and `8`, which the app no longer asks for.
 
 A hello the bridge cannot use closes the connection.
 
@@ -45,6 +44,31 @@ read each straight into a sound buffer without copying:
 | 2 TEXT | title, a zero byte, artist, a zero byte; Mac Roman, `?` for what that cannot say |
 | 3 FLUSH | none. The sender paused, stopped or skipped: drop every block queued. |
 | 4 IDLE | the receiver's name in the AirPlay list, then a zero byte. Sent on connecting and every 3 seconds while there is no sound, so the Newton knows the bridge is there (the app gives up after 20 seconds of nothing). |
+
+### ADPCM blocks
+
+With `ima` the sound is IMA ADPCM as QuickTime packs it ("ima4"), which the Newton's ROM
+codec TIMACodec plays: packets of 34 bytes, each two bytes of header (the decoder's
+value, top 9 bits, then its step index, 7 bits) and 64 samples of 4 bits, the earlier
+sample of each byte in its low half. The codec believes the header of the first packet of
+a frame, if it differs from where it stands, and runs on through the rest; so the encoder
+runs on too.
+
+The codec starts at a frame's first byte whatever the frame's `start` says, so for an
+`ima` Newton **every block has its 8-byte header last**, after the payload and its
+padding, and `blockBytes` less 8 must be a multiple of 34. The codec plays whole packets
+and leaves the header alone.
+
+### QOA blocks
+
+With `qoa` the sound is [QOA](https://qoaformat.org)'s, in MessagePlay's own wrapping:
+the payload is 16 bytes of the decoder's state (the last four samples, oldest first, then
+the four weights; 16 bits each, signed, high byte first) and then slices of 8 bytes, each
+4 bits of scale and 20 samples of 3 bits, as QOA has them. Every block starts from the
+state it carries, so `blockBytes` less 24 must be a multiple of 8, and the encoder cuts
+its own weights to 16 bits at each block's start, as the decoder will read them. The
+header is in front, as usual. The Newton decodes with machine code in the package
+(`newton/native/qoa.c`).
 
 Flag bit 0, START_NOW, on an AUDIO block: no more is coming for now, so play what is
 queued without waiting for the pool to fill. A stream's last block has it.
