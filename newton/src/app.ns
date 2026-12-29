@@ -1,0 +1,861 @@
+// MessagePlay: a Newton as a speaker. The MessagePlay bridge on another computer is
+// the AirPlay receiver; this app connects to it and plays the sound it sends.
+// Views, networking and sound, in Einstein Toolkit format. MPLogic (logic.ns) comes first.
+
+kAppName := "MessagePlay:TRH";
+kAppSymbol := '|MessagePlay:TRH|;
+kAppLabel := "MessagePlay";
+
+constant kPrefsSymbol := '|MessagePlay:TRH|;
+constant kPowerSymbol := '|MessagePlay:TRH|;
+constant kDefaultPort := 5460;
+constant kPoolBlocks := 6;          // blocks of sound held: a little over a second
+constant kStartBlocks := 5;         // queued before the channel is started: nearly all,
+                                    // so that the bridge can tell how fast they are played
+constant kHeaderBytes := 8;
+// The app tells the bridge of each block it has finished with, and the bridge then sends
+// no more than the app can hold. With nil the app sends nothing after its hello and the
+// bridge goes by how fast the connection takes the sound: cruder, and for a Newton whose
+// Internet Enabler will not send while it receives.
+constant kAcks := true;
+constant kIdleTimeout := 20000;     // the bridge says something every few seconds
+constant kRetryDelay := 5000;
+
+// ---- The log slip
+
+logSlip := {
+	_proto: protoFloatNGo,
+	viewJustify: 0,     // bounds from the screen's top left, not centred
+	viewBounds: {left: 0, top: 0, right: 0, bottom: 0},
+	fApp: nil,
+	viewSetupFormScript: func()
+	begin
+		local b := GetAppParams();
+		self.viewBounds := {left: b.appAreaLeft + 8, top: b.appAreaTop + 24,
+			right: b.appAreaLeft + b.appAreaWidth - 8, bottom: b.appAreaTop + b.appAreaHeight - 30};
+	end,
+};
+logText := {
+	viewClass: clParagraphView,
+	viewFlags: vVisible + vReadOnly,
+	viewFont: simpleFont9,
+	viewBounds: {left: 6, top: 6, right: -6, bottom: -22},
+	viewJustify: vjParentFullH + vjParentFullV + vjLeftH + vjTopV + noLineLimits,
+	viewSetupFormScript: func() self.text := fApp:LogText(),
+};
+AddStepForm(logSlip, logText);
+
+// ---- The settings slip. Closing it keeps what was written.
+
+settingsSlip := {
+	_proto: protoFloatNGo,
+	viewJustify: 0,
+	viewBounds: {left: 0, top: 0, right: 0, bottom: 0},
+	fApp: nil,
+	fFormat: 0,
+	viewSetupFormScript: func()
+	begin
+		local b := GetAppParams();
+		local left := b.appAreaLeft + (b.appAreaWidth - 264) div 2;
+		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 178};
+		self.fFormat := fApp.fPrefs.format;
+	end,
+	viewQuitScript: func()
+	begin
+		fApp:SavePrefs(setHost.entryLine.text, setPort.entryLine.text, fFormat);
+		nil;
+	end,
+};
+setHost := {
+	_proto: protoLabelInputLine,
+	label: "Bridge address",
+	viewBounds: {left: 8, top: 8, right: 256, bottom: 30},
+	textSetup: func() Clone(fApp.fPrefs.host),
+};
+AddStepForm(settingsSlip, setHost);
+StepDeclare(settingsSlip, setHost, 'setHost);
+setPort := {
+	_proto: protoLabelInputLine,
+	label: "Port",
+	viewBounds: {left: 8, top: 34, right: 256, bottom: 56},
+	textSetup: func() fApp.fPrefs.port & "",
+};
+AddStepForm(settingsSlip, setPort);
+StepDeclare(settingsSlip, setPort, 'setPort);
+setFormat := {
+	_proto: protoLabelPicker,
+	text: "Sound",
+	viewBounds: {left: 8, top: 62, right: 256, bottom: 78},
+	labelCommands: foreach f in MPLogic.formats collect f.label,
+	checkCurrentItem: true,
+	textSetup: func() labelCommands[fApp.fPrefs.format],
+	labelActionScript: func(index)
+	begin
+		fFormat := index;
+		nil;
+	end,
+};
+AddStepForm(settingsSlip, setFormat);
+setNote := {
+	_proto: protoStaticText,
+	text: "The address of the computer running the bridge.",
+	viewFont: simpleFont9,
+	viewBounds: {left: 8, top: 84, right: 256, bottom: 96},
+};
+AddStepForm(settingsSlip, setNote);
+
+// ---- The app
+
+newt.theForm := {
+	_proto: protoApp,
+	title: "MessagePlay",
+	logic: MPLogic,
+	logSlip: logSlip,
+	settingsSlip: settingsSlip,
+
+	fOpen: nil,
+	fPrefs: nil,
+	fState: 'idle,      // 'idle, 'connecting, 'ready (connected, nothing playing), 'playing
+	fWanted: nil,       // true while the user wants a connection: failures try again
+	fRetry: 0,          // counts retries asked for, so that an old one does nothing
+	fDetail: "",        // the smaller text under the state
+	fName: nil,         // what the bridge calls itself in the AirPlay list
+	fTitle: "",
+	fArtist: "",
+	fLinkID: nil,
+	fEndpoint: nil,
+	fFormat: nil,       // the one of logic.formats this connection uses
+	fChannel: nil,      // the sound channel, while connected
+	fPool: nil,         // the blocks: {samples, frame, busy, gen}
+	fGen: 0,            // which pool is the current one
+	fReading: nil,      // the block the network is filling
+	fQueued: 0,         // blocks given to the sound channel and not yet played
+	fPlaying: nil,      // the channel has been started and still has blocks
+	fEnding: true,      // the last sound block said that no more follows for now
+	fAcks: 0,           // blocks finished with that the bridge has not been told of
+	fSending: nil,      // true while those are on their way
+	fInInput: nil,      // true inside the endpoint's input script, where nothing may be sent
+	fBlocks: 0,
+	fGaps: 0,           // times the sound ran out while more was expected
+	fSlip: nil,
+	fLog: nil,
+
+	ViewSetupFormScript: func()
+	begin
+		local b := GetAppParams();
+		self.viewBounds := {left: b.appAreaLeft, top: b.appAreaTop,
+			right: b.appAreaLeft + b.appAreaWidth, bottom: b.appAreaTop + b.appAreaHeight};
+		// SyncView sends this again when the screen turns.
+		if fOpen then return nil;
+		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0});
+		if not HasSlot(fPrefs, 'format) or not fPrefs.format then fPrefs.format := 0;
+		self.fLog := [];
+		self.fState := 'idle;
+		self.fWanted := nil;
+		self.fLinkID := nil;
+		self.fEndpoint := nil;
+		self.fChannel := nil;
+		self.fPool := nil;
+		self.fReading := nil;
+		self.fQueued := 0;
+		self.fTitle := "";
+		self.fArtist := "";
+		self.fName := nil;
+		self.fDetail := "";
+		nil;
+	end,
+
+	ViewSetupDoneScript: func()
+	begin
+		if fOpen then return nil;
+		self.fOpen := true;
+		local app := self;
+		// Playing is no reason for the Newton to stay awake, as far as it knows.
+		RegPowerOff(kPowerSymbol, func(what, why)
+			if what = 'okToPowerOff then
+				(if why = 'idle and app.fState <> 'idle then nil else true)
+			else nil);
+		if StrLen(fPrefs.host) > 0 then AddDeferredSend(self, 'Connect, nil)
+		else self:Redraw();
+		nil;
+	end,
+
+	ViewQuitScript: func()
+	begin
+		// The view frame outlives a close.
+		self.fOpen := nil;
+		self.fWanted := nil;
+		self.fRetry := fRetry + 1;
+		UnRegPowerOff(kPowerSymbol);
+		self:CloseSlip();
+		self:CloseEndpoint();
+		self:CloseSound();
+		if fLinkID and GlobalFnExists('InetReleaseLink) then
+			InetReleaseLink(fLinkID, self, 'LinkReleased);
+		self.fLinkID := nil;
+		self.fState := 'idle;
+		nil;
+	end,
+
+	ReorientToScreen: func()
+	begin
+		self:SyncView();
+		nil;
+	end,
+
+	// Einstein adds this function to the Newton it emulates; a MessagePad has none.
+	InEinstein: func()
+		if GlobalFnExists('GetEinsteinVersionString) then true else nil,
+
+	// ---- What is on screen
+
+	StateText: func()
+		if fState = 'playing then "Playing"
+		else if fState = 'ready then "Ready"
+		else if fState = 'connecting then "Connecting..."
+		else if StrLen(fPrefs.host) = 0 then "Not set up"
+		else "Not connected",
+
+	DetailText: func()
+		if fState = 'ready then
+			"Choose \"" & (if fName then fName else "Newton") & "\" as the sound output on a Mac, or in the AirPlay list on a phone."
+		else if fState = 'idle and StrLen(fPrefs.host) = 0 then
+			"Tap Settings and write the address of the computer running the MessagePlay bridge."
+		else fDetail,
+
+	StatsText: func()
+		if fState = 'idle or fState = 'connecting then ""
+		else fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps & ".",
+
+	Redraw: func()
+	begin
+		if not fOpen then return nil;
+		SetValue(stateView, 'text, self:StateText());
+		SetValue(detailView, 'text, self:DetailText());
+		SetValue(titleView, 'text, if fState = 'playing then fTitle else "");
+		SetValue(artistView, 'text, if fState = 'playing then fArtist else "");
+		SetValue(connectControl, 'text, if fWanted then "Disconnect" else "Connect");
+		SetValue(statsView, 'text, self:StatsText());
+		RefreshViews();
+		nil;
+	end,
+
+	SetState: func(state, detail)
+	begin
+		self.fState := state;
+		self.fDetail := if detail then detail else "";
+		self:Redraw();
+	end,
+
+	Log: func(text)
+	begin
+		if Length(fLog) >= 40 then ArrayRemoveCount(fLog, 0, 10);
+		AddArraySlot(fLog, text);
+		nil;
+	end,
+
+	LogText: func()
+	begin
+		local out := "";
+		foreach line in fLog do out := out & line & unicodeCR;
+		if StrLen(out) = 0 then "Nothing has happened yet." else out;
+	end,
+
+	CloseSlip: func()
+	begin
+		local slip := fSlip;
+		self.fSlip := nil;
+		if slip then try slip:Close() onexception |evt.ex| do nil;
+		nil;
+	end,
+
+	OpenLog: func()
+	begin
+		self:CloseSlip();
+		self.fSlip := BuildContext({_proto: self.logSlip, fApp: self});
+		fSlip:Open();
+		nil;
+	end,
+
+	OpenSettings: func()
+	begin
+		self:CloseSlip();
+		self.fSlip := BuildContext({_proto: self.settingsSlip, fApp: self});
+		fSlip:Open();
+		nil;
+	end,
+
+	// From the settings slip as it closes, and from bin/newton bridge.
+	SavePrefs: func(host, port, format)
+	begin
+		host := logic:Trim(host);
+		port := if IsInteger(port) then port else logic:ParsePort(port);
+		if not port then port := fPrefs.port;
+		if not format then format := fPrefs.format;
+		local changed := not StrEqual(host, fPrefs.host) or port <> fPrefs.port or format <> fPrefs.format;
+		if not changed then return nil;
+		fPrefs.host := host;
+		fPrefs.port := port;
+		fPrefs.format := format;
+		EntryChangeXmit(fPrefs, nil);
+		// Deferred: the slip is still closing.
+		if StrLen(host) > 0 then AddDeferredSend(self, 'Connect, nil)
+		else AddDeferredSend(self, 'Disconnect, nil);
+		true;
+	end,
+
+	ConnectButton: func()
+		if fWanted then self:Disconnect() else self:Connect(),
+
+	// ---- The network: grab the link, find the bridge, connect, say hello, read blocks
+
+	Connect: func()
+	begin
+		if not fOpen then return nil;
+		self:CloseEndpoint();
+		self:CloseSound();
+		self.fRetry := fRetry + 1;
+		if StrLen(fPrefs.host) = 0 then begin
+			self.fWanted := nil;
+			return self:SetState('idle, nil);
+		end;
+		self.fWanted := true;
+		self:SetState('connecting, nil);
+		self:Log("---- Connecting to " & fPrefs.host & " port " & fPrefs.port);
+		if fLinkID then return self:FindBridge();
+		if not GlobalFnExists('InetGrabLink) then
+			return self:Failed("Newton Internet Enabler is not installed.", nil);
+		if GlobalFnExists('InetOpenConnectionSlip) then
+			InetOpenConnectionSlip(nil, self, 'SlipDone)
+		else
+			InetGrabLink(nil, self, 'LinkDone);
+		nil;
+	end,
+
+	Disconnect: func()
+	begin
+		self.fWanted := nil;
+		self.fRetry := fRetry + 1;
+		self:CloseEndpoint();
+		self:CloseSound();
+		self:Log("Disconnected");
+		self:SetState('idle, nil);
+	end,
+
+	SlipDone: func(action)
+		if action = 'connect then begin
+			if GlobalFnExists('InetGrabLinkVerbose) then
+				InetGrabLinkVerbose(nil, self, 'LinkDone)
+			else
+				InetGrabLink(nil, self, 'LinkDone);
+			nil;
+		end
+		else
+			self:Failed("Not connected to the network.", nil),
+
+	// Called many times while the link comes up.
+	LinkDone: func(linkID, status, err)
+	begin
+		if status then self:Log("Link: " & status.linkStatus);
+		if err then begin
+			self:Log("Link error " & err);
+			self.fLinkID := nil;
+			return self:Failed(logic:ErrorText(err), true);
+		end;
+		if status and status.linkStatus = 'connected and not fLinkID then begin
+			self.fLinkID := linkID;
+			if fWanted and fState = 'connecting then self:FindBridge();
+		end;
+		nil;
+	end,
+
+	LinkReleased: func(linkID, status, err)
+		nil,
+
+	FindBridge: func()
+	begin
+		local addr := logic:ParseIP(fPrefs.host);
+		if addr then return self:MakeEndpoint(addr);
+		self:Log("Looking up " & fPrefs.host);
+		DNSGetAddressFromName(fPrefs.host, self, 'NameDone);
+		nil;
+	end,
+
+	NameDone: func(results, err)
+	begin
+		if not fWanted or fState <> 'connecting then return nil;
+		if err or not results or Length(results) < 1 then
+			return self:Failed(logic:ErrorText(if err then err else -60797), true);
+		self:MakeEndpoint(results[0].resultIPAddress);
+	end,
+
+	// A callback from an endpoint that has been closed must do nothing.
+	Step: func(ep, message, args)
+		if ep and ep = fEndpoint then Perform(self, message, if args then args else []) else nil,
+
+	ExceptionCode: func(exception)
+		if HasSlot(exception, 'error) then exception.error
+		else if HasSlot(exception, 'data) and IsInteger(exception.data) then exception.data
+		else -1,
+
+	MakeEndpoint: func(addr)
+	begin
+		local app := self;
+		local ep := {
+			_proto: protoBasicEndpoint,
+			ExceptionHandler: func(error)
+				app:Step(self, 'NetError, [if IsInteger(error.data) then error.data else -1]),
+		};
+		try
+			ep:Instantiate(ep, [
+				{label: "inet", type: 'service, opCode: opSetRequired, result: nil},
+				{label: "ilid", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [fLinkID], typelist: ['struct, 'ulong]}},
+				{label: "itsv", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [1], typelist: ['struct, 'ulong]}},   // 1 is TCP
+			]);
+		onexception |evt.ex| do
+			return self:Failed(logic:ErrorText(self:ExceptionCode(CurrentException())), true);
+		self.fEndpoint := ep;
+		try
+			ep:Bind([
+				{label: "ilpt", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [0, true], typelist: ['struct, 'short, 'boolean]}},
+			], {
+				async: true,
+				reqTimeout: 30000,
+				CompletionScript: func(endpoint, options, result)
+					if result then app:Step(ep, 'NetError, [result]) else app:Step(ep, 'ConnectTo, [addr]),
+			});
+		onexception |evt.ex| do
+			self:NetError(self:ExceptionCode(CurrentException()));
+		nil;
+	end,
+
+	ConnectTo: func(addr)
+	begin
+		local app := self;
+		local ep := fEndpoint;
+		self:Log("Bound; connecting to " & addr[0] & "." & addr[1] & "." & addr[2] & "." & addr[3]);
+		try
+			ep:Connect([
+				{label: "itrs", type: 'option, opCode: opSetRequired, result: nil, form: 'template,
+					data: {arglist: [addr, fPrefs.port], typelist: ['struct, ['array, 'byte, 4], 'short]}},
+			], {
+				async: true,
+				reqTimeout: 30000,
+				CompletionScript: func(endpoint, options, result)
+					if result then app:Step(ep, 'NetError, [result]) else app:Step(ep, 'SayHello, nil),
+			});
+		onexception |evt.ex| do
+			self:NetError(self:ExceptionCode(CurrentException()));
+		nil;
+	end,
+
+	// The only thing the Newton ever sends: what kind of sound it wants.
+	SayHello: func()
+	begin
+		local app := self;
+		local ep := fEndpoint;
+		self.fFormat := logic:FormatAt(fPrefs.format);
+		self:Log("Connected; asking for " & fFormat.label);
+		try
+			ep:Output(logic:Hello(fFormat, self:InEinstein(), kPoolBlocks, kAcks), nil, {
+				async: true,
+				form: 'string,
+				reqTimeout: 30000,
+				CompletionScript: func(endpoint, options, result)
+					if result then app:Step(ep, 'NetError, [result]) else app:Step(ep, 'Listen, nil),
+			});
+		onexception |evt.ex| do
+			self:NetError(self:ExceptionCode(CurrentException()));
+		nil;
+	end,
+
+	Listen: func()
+	begin
+		try
+			self:OpenSound();
+		onexception |evt.ex| do begin
+			self:Log("Sound: " & CurrentException().name);
+			self:CloseEndpoint();
+			self:CloseSound();
+			return self:Failed("The Newton's sound channel could not be opened.", nil);
+		end;
+		self.fBlocks := 0;
+		self.fGaps := 0;
+		self:SetState('ready, nil);
+		self:ReadBlock();
+		nil;
+	end,
+
+	// Reads the next block into a free one of the pool; nil when there is none, and
+	// the network then waits for the sound to catch up.
+	ReadBlock: func()
+	begin
+		if fReading or not fEndpoint or not fPool then return nil;
+		local rec := nil;
+		foreach r in fPool do
+			if not rec and not r.busy then rec := r;
+		if not rec then return nil;
+		local app := self;
+		local ep := fEndpoint;
+		self.fReading := rec;
+		try
+			ep:SetInputSpec({
+				form: 'binary,
+				target: {data: rec.samples, offset: 0},
+				termination: {byteCount: fFormat.bytes},
+				reqTimeout: kIdleTimeout,
+				InputScript: func(endpoint, data, terminator, options)
+					app:Step(ep, 'GotBlock, [rec]),
+				CompletionScript: func(endpoint, options, result)
+					app:Step(ep, 'ReadFailed, [result]),
+			});
+		onexception |evt.ex| do begin
+			self.fReading := nil;
+			AddDeferredSend(self, 'NetError, [self:ExceptionCode(CurrentException())]);
+			return nil;
+		end;
+		true;
+	end,
+
+	ReadFailed: func(result)
+	begin
+		self:Log("Reading stopped with " & result & "; " & fQueued & " queued, " & fAcks & " to tell of"
+			& (if fSending then ", telling" else ""));
+		self:NetError(result);
+	end,
+
+	// Runs inside the endpoint's input script: it must send nothing.
+	GotBlock: func(rec)
+	begin
+		self.fReading := nil;
+		self.fInInput := true;
+		self:TakeBlock(rec);
+		self.fInInput := nil;
+		// A flush finished with blocks in there: say so now.
+		if fAcks > 0 and not fSending then AddDeferredSend(self, 'SendAcks, nil);
+		nil;
+	end,
+
+	TakeBlock: func(rec)
+	begin
+		local d := rec.samples;
+		local h := logic:Header(ExtractByte(d, 0), ExtractByte(d, 1), ExtractByte(d, 2), ExtractByte(d, 3),
+			ExtractByte(d, 4), fFormat.bytes);
+		if not h then begin
+			self:Log("Not a block: " & ExtractByte(d, 0) & " " & ExtractByte(d, 1) & " " & ExtractByte(d, 2) & " " & ExtractByte(d, 3));
+			fEndpoint:SetInputSpec(nil);
+			AddDeferredSend(self, 'NetError, [-2]);
+			return nil;
+		end;
+		try
+			if h.type = 1 then self:GotSound(rec, h)
+			else if h.type = 2 then self:GotText(d)
+			else if h.type = 3 then self:Flush()
+			else self:GotIdle(d, h);
+		onexception |evt.ex| do begin
+			self:Log("Block " & h.type & ": " & CurrentException().name & " " & self:ExceptionCode(CurrentException()));
+			fEndpoint:SetInputSpec(nil);
+			AddDeferredSend(self, 'NetError, [-3]);
+			return nil;
+		end;
+		// With every block queued, stop reading: the spec would otherwise fill this one again.
+		if not self:ReadBlock() and not fReading then fEndpoint:SetInputSpec(nil);
+		nil;
+	end,
+
+	GotSound: func(rec, h)
+	begin
+		local samples := if fFormat.bits = 16 then h.count div 2 else h.count;
+		self.fEnding := h.startNow;
+		if samples > 0 then begin
+			rec.frame.count := samples;
+			rec.busy := true;
+			self.fQueued := fQueued + 1;
+			self.fBlocks := fBlocks + 1;
+			fChannel:Schedule(rec.frame);
+		end;
+		if not fPlaying and logic:ShouldStart(fQueued, h.startNow, kStartBlocks) then begin
+			fChannel:Start(true);
+			self.fPlaying := true;
+		end;
+		if fState <> 'playing then self:SetState('playing, nil)
+		else if fBlocks mod 16 = 0 and fOpen then SetValue(statsView, 'text, self:StatsText());
+		nil;
+	end,
+
+	// The title, a zero byte, the artist, a zero byte.
+	GotText: func(d)
+	begin
+		self.fTitle := ExtractCString(d, kHeaderBytes);
+		self.fArtist := ExtractCString(d, kHeaderBytes + StrLen(fTitle) + 1);
+		self:Log("Now: " & fTitle & " / " & fArtist);
+		if fState = 'playing then self:Redraw();
+		nil;
+	end,
+
+	// Nothing to play; the payload is the bridge's name in the AirPlay list.
+	GotIdle: func(d, h)
+	begin
+		if h.count > 0 then begin
+			local name := ExtractCString(d, kHeaderBytes);
+			if not fName or not StrEqual(name, fName) then begin
+				self.fName := name;
+				if fState = 'ready then self:Redraw();
+			end;
+		end;
+		nil;
+	end,
+
+	// The sender paused or stopped: drop what is queued.
+	Flush: func()
+	begin
+		self.fEnding := true;
+		// Every queued frame gets its callback, with state 1, before Stop returns.
+		if fChannel then fChannel:Stop();
+		if fState = 'playing then self:SetState('ready, nil);
+		nil;
+	end,
+
+	// ---- Sound
+
+	OpenSound: func()
+	begin
+		self:CloseSound();
+		self.fGen := fGen + 1;
+		self.fQueued := 0;
+		self.fPlaying := nil;
+		self.fEnding := true;
+		self.fAcks := 0;
+		self.fSending := nil;
+		self.fInInput := nil;
+		self.fChannel := {_proto: protoSoundChannel};
+		fChannel:Open();
+		local pool := [];
+		for i := 1 to kPoolBlocks do AddArraySlot(pool, self:MakeBlock(fFormat, fGen));
+		self.fPool := pool;
+		nil;
+	end,
+
+	// A method of its own so that each callback holds its own rec.
+	MakeBlock: func(format, gen)
+	begin
+		local app := self;
+		local wide := format.bits = 16;
+		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen};
+		rec.frame := {
+			sndFrameType: 'simpleSound,
+			samples: rec.samples,
+			samplingRate: format.real,
+			// 6 is kSampleLinear, 1 kSampleMuLaw, 0 kSampleStandard (8-bit, unsigned)
+			compressionType: if wide then 6 else if format.mulaw then 1 else 0,
+			dataType: if wide then k16Bit else k8Bit,
+			start: if wide then kHeaderBytes div 2 else kHeaderBytes,   // past the header
+			count: 0,
+			callback: func(state, result) app:BlockDone(rec, state, result),
+		};
+		rec;
+	end,
+
+	CloseSound: func()
+	begin
+		local channel := fChannel;
+		self.fChannel := nil;
+		self.fPool := nil;
+		self.fReading := nil;
+		self.fQueued := 0;
+		self.fPlaying := nil;
+		self.fGen := fGen + 1;
+		if channel then begin
+			try channel:Stop() onexception |evt.ex| do nil;
+			try channel:Close() onexception |evt.ex| do nil;
+		end;
+		nil;
+	end,
+
+	// The sound channel has finished with a block (state 0), or dropped it (1).
+	BlockDone: func(rec, state, result)
+	begin
+		if rec.gen <> fGen or not rec.busy then return nil;
+		if result and result <> 0 then self:Log("Block ended with state " & state & ", result " & result);
+		rec.busy := nil;
+		self.fQueued := fQueued - 1;
+		if fQueued = 0 then begin
+			// The channel has stopped by itself, and wants starting for the next block.
+			self.fPlaying := nil;
+			if fEnding then begin
+				if fState = 'playing then self:SetState('ready, nil);
+			end
+			else if state = 0 then begin
+				self.fGaps := fGaps + 1;
+				self:Log("Ran out of sound after block " & fBlocks);
+			end;
+		end;
+		if not fReading then self:ReadBlock();
+		self.fAcks := fAcks + 1;
+		self:SendAcks();
+		nil;
+	end,
+
+	// Tells the bridge how many blocks have been finished with since it was last told,
+	// one send at a time, and never from inside the input script.
+	SendAcks: func()
+	begin
+		if not kAcks or fSending or fInInput or fAcks = 0 or not fEndpoint then return nil;
+		local app := self;
+		local ep := fEndpoint;
+		local text := logic:Acks(fAcks);
+		self.fAcks := 0;
+		self.fSending := true;
+		try
+			ep:Output(text, nil, {
+				async: true,
+				form: 'string,
+				reqTimeout: 30000,
+				CompletionScript: func(endpoint, options, result)
+					app:Step(ep, 'AcksSent, [result]),
+			});
+		onexception |evt.ex| do begin
+			self.fSending := nil;
+			AddDeferredSend(self, 'NetError, [self:ExceptionCode(CurrentException())]);
+		end;
+		nil;
+	end,
+
+	AcksSent: func(result)
+	begin
+		self.fSending := nil;
+		if result then begin
+			self:Log("Telling the bridge failed with " & result);
+			return self:NetError(result);
+		end;
+		self:SendAcks();
+	end,
+
+	// ---- Failures
+
+	CloseEndpoint: func()
+	begin
+		local ep := fEndpoint;
+		self.fEndpoint := nil;
+		self.fReading := nil;
+		if ep then begin
+			try ep:Disconnect(true, nil) onexception |evt.ex| do nil;
+			try ep:UnBind(nil) onexception |evt.ex| do nil;
+			try ep:Dispose() onexception |evt.ex| do nil;
+		end;
+		nil;
+	end,
+
+	NetError: func(code)
+	begin
+		self:Log("Network error " & code & " after " & fBlocks & " blocks");
+		self:CloseEndpoint();
+		self:CloseSound();
+		self:Failed(logic:ErrorText(code), true);
+	end,
+
+	// Says what went wrong; with again, tries once more in a while, as long as the
+	// user still wants the connection.
+	Failed: func(message, again)
+	begin
+		self:Log("Failed: " & message);
+		if again and fWanted and fOpen then begin
+			self.fRetry := fRetry + 1;
+			AddDelayedSend(self, 'Retry, [fRetry], kRetryDelay);
+			self:SetState('idle, message & " Trying again in a moment.");
+		end
+		else begin
+			self.fWanted := nil;
+			self:SetState('idle, message);
+		end;
+		nil;
+	end,
+
+	Retry: func(count)
+		if count = fRetry and fWanted and fOpen and fState = 'idle then self:Connect() else nil,
+};
+
+stateView := {
+	_proto: protoStaticText,
+	viewFont: ROM_fontSystem18Bold,
+	viewBounds: {left: 12, top: 26, right: -12, bottom: 50},
+	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjCenterV + oneLineOnly,
+	text: "",
+	viewSetupFormScript: func() self.text := :StateText(),
+};
+AddStepForm(newt.theForm, stateView);
+StepDeclare(newt.theForm, stateView, 'stateView);
+
+detailView := {
+	viewClass: clParagraphView,
+	viewFlags: vVisible + vReadOnly,
+	viewFont: simpleFont10,
+	viewBounds: {left: 12, top: 54, right: -12, bottom: 96},
+	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjTopV + noLineLimits,
+	text: "",
+	viewSetupFormScript: func() self.text := :DetailText(),
+};
+AddStepForm(newt.theForm, detailView);
+StepDeclare(newt.theForm, detailView, 'detailView);
+
+titleView := {
+	_proto: protoStaticText,
+	viewFont: ROM_fontSystem14Bold,
+	viewBounds: {left: 12, top: 100, right: -12, bottom: 120},
+	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjCenterV + oneLineOnly,
+	text: "",
+	viewSetupFormScript: func() self.text := if fState = 'playing then fTitle else "",
+};
+AddStepForm(newt.theForm, titleView);
+StepDeclare(newt.theForm, titleView, 'titleView);
+
+artistView := {
+	_proto: protoStaticText,
+	viewFont: simpleFont12,
+	viewBounds: {left: 12, top: 122, right: -12, bottom: 140},
+	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjCenterV + oneLineOnly,
+	text: "",
+	viewSetupFormScript: func() self.text := if fState = 'playing then fArtist else "",
+};
+AddStepForm(newt.theForm, artistView);
+StepDeclare(newt.theForm, artistView, 'artistView);
+
+connectControl := {
+	_proto: protoTextButton,
+	viewBounds: {left: 12, top: 152, right: 92, bottom: 168},
+	text: "Connect",
+	viewSetupFormScript: func() self.text := if fWanted then "Disconnect" else "Connect",
+	buttonClickScript: func() base:ConnectButton(),
+};
+AddStepForm(newt.theForm, connectControl);
+StepDeclare(newt.theForm, connectControl, 'connectControl);
+
+settingsButton := {
+	_proto: protoTextButton,
+	viewBounds: {left: 102, top: 152, right: 166, bottom: 168},
+	text: "Settings",
+	buttonClickScript: func() base:OpenSettings(),
+};
+AddStepForm(newt.theForm, settingsButton);
+
+logButton := {
+	_proto: protoTextButton,
+	viewBounds: {left: 176, top: 152, right: 216, bottom: 168},
+	text: "Log",
+	buttonClickScript: func() base:OpenLog(),
+};
+AddStepForm(newt.theForm, logButton);
+
+statsView := {
+	_proto: protoStaticText,
+	viewFont: simpleFont9,
+	viewBounds: {left: 12, top: 178, right: -12, bottom: 192},
+	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjCenterV + oneLineOnly,
+	text: "",
+	viewSetupFormScript: func() self.text := :StatsText(),
+};
+AddStepForm(newt.theForm, statsView);
+StepDeclare(newt.theForm, statsView, 'statsView);

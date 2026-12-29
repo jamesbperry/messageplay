@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Runs the MessagePlay bridge: the AirPlay receiver, and the sound for the Newton.
+# bin/bridge --help lists what it takes.
+exec python3 "$(cd "$(dirname "$0")" && pwd)/../bridge/messageplay_bridge.py" "$@"

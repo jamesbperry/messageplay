@@ -1,0 +1,92 @@
+// Tests for src/logic.ns. Run with newton/test.sh.
+begin
+local passed := 0, failed := 0;
+local L := MPLogic;
+local Same := nil;
+Same := func(a, b)
+begin
+	if IsString(a) and IsString(b) then return StrExactCompare(a, b) = 0;
+	if IsArray(a) and IsArray(b) then begin
+		if Length(a) <> Length(b) then return nil;
+		for i := 0 to Length(a) - 1 do
+			if not call Same with (a[i], b[i]) then return nil;
+		return true;
+	end;
+	a = b;
+end;
+local Check := func(name, got, want)
+	if call Same with (got, want) then passed := passed + 1
+	else begin
+		failed := failed + 1;
+		Print("FAIL " & name & "\n  got:  "); P(got); Print("  want: "); P(want);
+	end;
+
+try
+	// Addresses
+	call Check with ("an address", L:ParseIP("192.168.8.20"), [192, 168, 8, 20]);
+	call Check with ("zeros", L:ParseIP("10.0.0.1"), [10, 0, 0, 1]);
+	call Check with ("a name is no address", L:ParseIP("bridge.local"), nil);
+	call Check with ("three parts", L:ParseIP("10.0.1"), nil);
+	call Check with ("five parts", L:ParseIP("10.0.0.1.2"), nil);
+	call Check with ("too large", L:ParseIP("10.0.0.256"), nil);
+	call Check with ("ends in a dot", L:ParseIP("10.0.0."), nil);
+	call Check with ("empty", L:ParseIP(""), nil);
+	call Check with ("nil", L:ParseIP(nil), nil);
+	call Check with ("trimmed", L:Trim(" 10.0. 0.1 "), "10.0.0.1");
+
+	// Ports
+	call Check with ("a port", L:ParsePort("5460"), 5460);
+	call Check with ("a port with a space", L:ParsePort("54 60"), 5460);
+	call Check with ("not a port", L:ParsePort("54a0"), nil);
+	call Check with ("too large a port", L:ParsePort("70000"), nil);
+	call Check with ("no port", L:ParsePort(""), nil);
+	call Check with ("port zero", L:ParsePort("0"), nil);
+
+	// The hello
+	call Check with ("hello", L:Hello(L:FormatAt(0), nil, 6, true), "MPLAY 1 22026 16 8192 6 1\n");
+	call Check with ("hello in Einstein", L:Hello(L:FormatAt(0), true, 6, true), "MPLAY 1 22431 16 8192 6 1\n");
+	call Check with ("hello, lightest, saying nothing after", L:Hello(L:FormatAt(6), nil, 6, nil), "MPLAY 1 10800 mu 2048 6 0\n");
+	call Check with ("hello, 16 kHz", L:Hello(L:FormatAt(3), nil, 6, true), "MPLAY 1 16000 16 6000 6 1\n");
+	call Check with ("hello, mu-law in Einstein", L:Hello(L:FormatAt(4), true, 6, true), "MPLAY 1 21997 mu 4096 6 1\n");
+	call Check with ("seven formats", Length(L.formats), 7);
+	call Check with ("a format that is not there", L:FormatAt(7).bits, 16);
+	call Check with ("no format", L:FormatAt(nil).bytes, 8192);
+	call Check with ("acks", L:Acks(3), "kkk");
+	call Check with ("no acks", L:Acks(0), "");
+
+	// Every format's block lasts about as long: (bytes - 8) / (bits / 8) / rate
+	foreach f in L.formats do begin
+		local ms := ((f.bytes - 8) div (f.bits div 8)) * 1000 div f.rate;
+		call Check with ("a block of " & f.label & " in ms", ms >= 180 and ms <= 190, true);
+		call Check with ("a block of " & f.label & " is even", f.bytes mod 2, 0);
+		call Check with (f.label & ": mu-law is 8 bits", not f.mulaw or f.bits = 8, true);
+	end;
+
+	// Headers
+	call Check with ("sound", L:Header(77, 1, 31, 248, 0, 8192).count, 8184);
+	call Check with ("sound's type", L:Header(77, 1, 31, 248, 0, 8192).type, 1);
+	call Check with ("not the last", L:Header(77, 1, 31, 248, 0, 8192).startNow, nil);
+	call Check with ("the last", L:Header(77, 1, 0, 10, 1, 8192).startNow, true);
+	call Check with ("not a block", L:Header(72, 1, 0, 10, 0, 8192), nil);
+	call Check with ("too long for the block", L:Header(77, 1, 31, 249, 0, 8192), nil);
+	call Check with ("no such type", L:Header(77, 9, 0, 0, 0, 8192), nil);
+	call Check with ("type zero", L:Header(77, 0, 0, 0, 0, 8192), nil);
+	call Check with ("idle", L:Header(77, 4, 0, 7, 0, 2048).type, 4);
+
+	// Starting the channel
+	call Check with ("not with nothing", L:ShouldStart(0, true, 5), nil);
+	call Check with ("not with too few", L:ShouldStart(4, nil, 5), nil);
+	call Check with ("with enough", L:ShouldStart(5, nil, 5), true);
+	call Check with ("with few, when told", L:ShouldStart(1, true, 5), true);
+
+	// Errors
+	call Check with ("an error we know", StrPos(L:ErrorText(-16009), "closed", 0) <> nil, true);
+	call Check with ("one we do not", L:ErrorText(-123), "Network error -123.");
+onexception |evt.ex| do begin
+	failed := failed + 1;
+	Print("FAIL: an exception stopped the tests\n");
+end;
+
+if failed = 0 then Print("ALL PASSED (" & passed & ")\n")
+else Print(failed & " FAILED, " & passed & " passed\n");
+end;

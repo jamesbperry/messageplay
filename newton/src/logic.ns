@@ -1,0 +1,124 @@
+// Everything with no views and no Newton OS calls, so that newt64 can test it
+// (newton/test.sh). Uses only what both newt64 and a Newton have: StrLen in place of
+// Length for strings, and no NumberStr, Min or StringToNumber.
+
+MPLogic := {
+	// What the app can ask the bridge for. A block is one read from the network and one
+	// sound frame: its first 8 bytes are the header, the rest samples. Each block is
+	// about 185 ms of sound. real is what the sound frame says; rate is how many samples
+	// a second the bridge should expect to be played, which it then corrects by what it
+	// sees. Einstein plays faster than it tells Newton OS (22050 Hz for 21600), so there
+	// the samples go 1.8% sooner.
+	//
+	// The Newton's sound hardware runs at 21600 Hz, and Newton OS converts every other
+	// rate to that as it plays. Mu-law is 8 bits a sample that say what 14 would, with
+	// the steps small where the sound is quiet: half the bytes of 16-bit, and none of
+	// plain 8-bit's hiss.
+	formats: [
+		{label: "Best: 22 kHz, 16-bit", rate: 22026, einstein: 22431, real: 22026.43172, bits: 16, bytes: 8192},
+		{label: "21.6 kHz, 16-bit", rate: 21600, einstein: 21997, real: 21600.0, bits: 16, bytes: 8192},
+		{label: "18 kHz, 16-bit", rate: 18000, einstein: 18331, real: 18000.0, bits: 16, bytes: 6800},
+		{label: "16 kHz, 16-bit", rate: 16000, einstein: 16294, real: 16000.0, bits: 16, bytes: 6000},
+		{label: "21.6 kHz, mu-law", rate: 21600, einstein: 21997, real: 21600.0, bits: 8, mulaw: true, bytes: 4096},
+		{label: "10.8 kHz, 16-bit", rate: 10800, einstein: 10999, real: 10800.0, bits: 16, bytes: 4096},
+		{label: "Lightest: 10.8 kHz, mu-law", rate: 10800, einstein: 10999, real: 10800.0, bits: 8, mulaw: true, bytes: 2048},
+	],
+
+	FormatAt: func(index)
+		if index and index >= 0 and index < Length(formats) then formats[index] else formats[0],
+
+	// The line that opens the conversation with the bridge: the samples a second it should
+	// expect to be played, their size in bits (or mu for mu-law), a block's size, how many blocks the app holds, and
+	// whether the app will say when it has finished with each (1) or not (0).
+	Hello: func(format, inEinstein, blocks, acks)
+		"MPLAY 1 " & (if inEinstein then format.einstein else format.rate) & " "
+			& (if format.mulaw then "mu" else format.bits) & " " & format.bytes
+			& " " & blocks & " " & (if acks then 1 else 0) & "\n",
+
+	// What to send for count blocks finished with: one letter each.
+	Acks: func(count)
+	begin
+		local out := "";
+		for i := 1 to count do out := out & "k";
+		out;
+	end,
+
+	IsDigit: func(c)
+		Ord(c) >= 48 and Ord(c) <= 57,
+
+	// "192.168.1.20" as [192, 168, 1, 20]; nil for anything else.
+	ParseIP: func(str)
+	begin
+		if not str then return nil;
+		local out := [], n := nil, len := StrLen(str);
+		for i := 0 to len - 1 do begin
+			local c := str[i];
+			if self:IsDigit(c) then begin
+				n := (if n then n else 0) * 10 + Ord(c) - 48;
+				if n > 255 then return nil;
+			end
+			else if c = $. and n then begin
+				AddArraySlot(out, n);
+				n := nil;
+			end
+			else return nil;
+		end;
+		if not n then return nil;
+		AddArraySlot(out, n);
+		if Length(out) = 4 then out else nil;
+	end,
+
+	// A port number from what was written, or nil.
+	ParsePort: func(str)
+	begin
+		if not str then return nil;
+		local n := nil, len := StrLen(str);
+		for i := 0 to len - 1 do begin
+			local c := str[i];
+			if self:IsDigit(c) then begin
+				n := (if n then n else 0) * 10 + Ord(c) - 48;
+				if n > 65535 then return nil;
+			end
+			else if c <> $  then return nil;
+		end;
+		if n and n > 0 then n else nil;
+	end,
+
+	// Without the spaces a pen leaves around an address.
+	Trim: func(str)
+	begin
+		local out := "", len := StrLen(str);
+		for i := 0 to len - 1 do
+			if Ord(str[i]) > 32 then out := out & str[i];
+		out;
+	end,
+
+	// A block's header, from its first five bytes: 'M', the type, the payload's length
+	// (two bytes, high first) and the flags. nil if it is not a header, or the length
+	// does not fit a block of blockBytes.
+	Header: func(b0, b1, b2, b3, b4, blockBytes)
+	begin
+		if b0 <> 77 then return nil;
+		local count := b2 * 256 + b3;
+		if count > blockBytes - 8 then return nil;
+		if b1 < 1 or b1 > 4 then return nil;
+		{type: b1, count: count, startNow: Band(b4, 1) <> 0};
+	end,
+
+	// Whether to start the sound channel: enough is queued to ride out a late block,
+	// or the bridge said that nothing more is coming for now.
+	ShouldStart: func(queued, startNow, startBlocks)
+		if queued > 0 and (startNow or queued >= startBlocks) then true else nil,
+
+	// The codes are those Proxipia met on a MessagePad and in Einstein.
+	ErrorText: func(code)
+		if not code then "Stopped."
+		else if code = -60501 then "No Internet setup was found. Set one up in Internet Setup."
+		else if code = -60504 or code = -60505 then "The network connection could not be made."
+		else if code <= -60751 and code >= -60815 then "The bridge's name could not be looked up. Try its numeric address in Settings."
+		else if code = -60010 then "The bridge did not answer. Check its address in Settings and that it is running."
+		else if code = -16005 then "The bridge said nothing for too long."
+		else if code = -16009 or code = -16013 then "The bridge closed the connection."
+		else if code = -2 then "The bridge sent something unreadable."
+		else "Network error " & code & ".",
+};
