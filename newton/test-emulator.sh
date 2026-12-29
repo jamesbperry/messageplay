@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The whole way through, in the headless Newton: the bridge plays a test tone, the app
 # connects and plays it, and what the Newton's speaker would have given out is checked
-# for the tone, unbroken, in each of the seven sound formats. Then the app is used as a
+# for the tone, unbroken, in each of the three sound formats. Then the app is used as a
 # person uses it, with the pen and the keys.
 #
 # Needs the headless Newton running with its sound going to a file, which this project's
-# newton.sh arranges: bin/newton start. Ends with ALL PASSED; takes about five minutes.
+# newton.sh arranges: bin/newton start. Ends with ALL PASSED; takes about three minutes.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 newton="$here/../bin/newton"
@@ -13,8 +13,8 @@ bridge="$here/../bridge/messageplay_bridge.py"
 home="${NEWTON_HOME:-$HOME/.newton-dev/messageplay}"
 sound="$home/sound.raw"
 port=5461                      # not the usual one: a bridge may be running
-seconds=10
-after=12                       # from the app connecting to the tone: the app has opened by then
+seconds=6
+after=8                        # from the app connecting to the tone: the app has opened by then
 log="$(mktemp "${TMPDIR:-/tmp}/messageplay-bridge.XXXXXX")"
 failed=0
 
@@ -40,7 +40,7 @@ await() {
 # Einstein plays what Newton OS gives it a little fast, and the bridge makes up for
 # that, so the tone comes out at its own pitch.
 connections=0
-for format in 0 1 2 3 4 5 6; do
+for format in 0 1 2; do
     "$newton" bridge 127.0.0.1 "$port" "$format" > /dev/null 2>&1
     connections=$((connections + 1))
     if ! await "connected:" "$connections"; then fail "format $format: the app did not connect"; continue; fi

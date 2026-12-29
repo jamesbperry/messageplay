@@ -11,7 +11,7 @@ app_network=yes                             # with a bridge address set, it asks
 # A Newton of this app's own, so that two apps do not disturb each other.
 NEWTON_HOME="${NEWTON_HOME:-$HOME/.newton-dev/messageplay}"
 
-#: bridge HOST [PORT] [FORMAT]   set the bridge's address (FORMAT 0 to 6) and open the app
+#: bridge HOST [PORT] [FORMAT]   set the bridge's address (FORMAT 0, 1 or 2) and open the app
 # Writes the app's preferences while it is closed, as its Settings slip would.
 cmd_bridge() {
     local host="${1:?bin/newton bridge HOST [PORT] [FORMAT]}" port="${2:-5460}" format="${3:-0}"

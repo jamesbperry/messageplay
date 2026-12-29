@@ -136,6 +136,8 @@ newt.theForm := {
 	fSending: nil,      // true while those are on their way
 	fInInput: nil,      // true inside the endpoint's input script, where nothing may be sent
 	fBlocks: 0,
+	fLoadTicks: 0,      // ticks blocks took to come since the screen last said, and how many blocks
+	fLoads: 0,
 	fGaps: 0,           // times the sound ran out while more was expected
 	fSlip: nil,
 	fLog: nil,
@@ -225,7 +227,17 @@ newt.theForm := {
 
 	StatsText: func()
 		if fState = 'idle or fState = 'connecting then ""
-		else fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps & ".",
+		else begin
+			// A block must load in less time than it plays for, with room to spare.
+			local text := fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps;
+			if fLoads > 0 then begin
+				text := text & ", load " & logic:LoadMs(fLoadTicks, fLoads) & " of "
+					& logic:BlockMs(fFormat) & " ms";
+				self.fLoadTicks := 0;
+				self.fLoads := 0;
+			end;
+			text & ".";
+		end,
 
 	Redraw: func()
 	begin
@@ -484,6 +496,8 @@ newt.theForm := {
 		end;
 		self.fBlocks := 0;
 		self.fGaps := 0;
+		self.fLoadTicks := 0;
+		self.fLoads := 0;
 		self:SetState('ready, nil);
 		self:ReadBlock();
 		nil;
@@ -501,8 +515,11 @@ newt.theForm := {
 		local app := self;
 		local ep := fEndpoint;
 		self.fReading := rec;
-		try
-			ep:SetInputSpec({
+		// Each block keeps its own input spec, made once: nothing new for the Newton to
+		// make, and later sweep up, as each block comes.
+		if rec.ep <> ep then begin
+			rec.ep := ep;
+			rec.spec := {
 				form: 'binary,
 				target: {data: rec.samples, offset: 0},
 				termination: {byteCount: fFormat.bytes},
@@ -511,7 +528,11 @@ newt.theForm := {
 					app:Step(ep, 'GotBlock, [rec]),
 				CompletionScript: func(endpoint, options, result)
 					app:Step(ep, 'ReadFailed, [result]),
-			});
+			};
+		end;
+		rec.asked := Ticks();
+		try
+			ep:SetInputSpec(rec.spec);
 		onexception |evt.ex| do begin
 			self.fReading := nil;
 			AddDeferredSend(self, 'NetError, [self:ExceptionCode(CurrentException())]);
@@ -542,10 +563,11 @@ newt.theForm := {
 	TakeBlock: func(rec)
 	begin
 		local d := rec.samples;
-		local h := logic:Header(ExtractByte(d, 0), ExtractByte(d, 1), ExtractByte(d, 2), ExtractByte(d, 3),
-			ExtractByte(d, 4), fFormat.bytes);
+		local at := logic:HeaderAt(fFormat);
+		local h := logic:Header(ExtractByte(d, at), ExtractByte(d, at + 1), ExtractByte(d, at + 2), ExtractByte(d, at + 3),
+			ExtractByte(d, at + 4), fFormat.bytes);
 		if not h then begin
-			self:Log("Not a block: " & ExtractByte(d, 0) & " " & ExtractByte(d, 1) & " " & ExtractByte(d, 2) & " " & ExtractByte(d, 3));
+			self:Log("Not a block: " & ExtractByte(d, at) & " " & ExtractByte(d, at + 1) & " " & ExtractByte(d, at + 2) & " " & ExtractByte(d, at + 3));
 			fEndpoint:SetInputSpec(nil);
 			AddDeferredSend(self, 'NetError, [-2]);
 			return nil;
@@ -568,8 +590,21 @@ newt.theForm := {
 
 	GotSound: func(rec, h)
 	begin
-		local samples := if fFormat.bits = 16 then h.count div 2 else h.count;
+		local samples := logic:Samples(fFormat, h.count);
+		// How long the block took to come, from asking for it: what the screen calls load.
+		self.fLoadTicks := fLoadTicks + Ticks() - rec.asked;
+		self.fLoads := fLoads + 1;
 		self.fEnding := h.startNow;
+		if samples > 0 and fFormat.qoa then begin
+			// The package's own decoder: from the block into the frame's 16-bit samples.
+			local made := logic:nativeQoa(rec.samples, kHeaderBytes, logic:Slices(h.count), logic.qoaScales, rec.pcm);
+			if made <> samples then begin
+				self:Log("The QOA decoder made " & (if made then made else "no") & " samples of " & samples);
+				fEndpoint:SetInputSpec(nil);
+				AddDeferredSend(self, 'NetError, [-2]);
+				return nil;
+			end;
+		end;
 		if samples > 0 then begin
 			rec.frame.count := samples;
 			rec.busy := true;
@@ -589,8 +624,9 @@ newt.theForm := {
 	// The title, a zero byte, the artist, a zero byte.
 	GotText: func(d)
 	begin
-		self.fTitle := ExtractCString(d, kHeaderBytes);
-		self.fArtist := ExtractCString(d, kHeaderBytes + StrLen(fTitle) + 1);
+		local at := logic:PayloadAt(fFormat);
+		self.fTitle := ExtractCString(d, at);
+		self.fArtist := ExtractCString(d, at + StrLen(fTitle) + 1);
 		self:Log("Now: " & fTitle & " / " & fArtist);
 		if fState = 'playing then self:Redraw();
 		nil;
@@ -600,7 +636,7 @@ newt.theForm := {
 	GotIdle: func(d, h)
 	begin
 		if h.count > 0 then begin
-			local name := ExtractCString(d, kHeaderBytes);
+			local name := ExtractCString(d, logic:PayloadAt(fFormat));
 			if not fName or not StrEqual(name, fName) then begin
 				self.fName := name;
 				if fState = 'ready then self:Redraw();
@@ -644,7 +680,8 @@ newt.theForm := {
 	begin
 		local app := self;
 		local wide := format.bits = 16;
-		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen};
+		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen,
+			spec: nil, ep: nil, asked: 0, pcm: nil};
 		rec.frame := {
 			sndFrameType: 'simpleSound,
 			samples: rec.samples,
@@ -652,10 +689,26 @@ newt.theForm := {
 			// 6 is kSampleLinear, 1 kSampleMuLaw, 0 kSampleStandard (8-bit, unsigned)
 			compressionType: if wide then 6 else if format.mulaw then 1 else 0,
 			dataType: if wide then k16Bit else k8Bit,
-			start: if wide then kHeaderBytes div 2 else kHeaderBytes,   // past the header
+			start: logic:FirstSample(format),   // past the header
 			count: 0,
 			callback: func(state, result) app:BlockDone(rec, state, result),
 		};
+		if format.qoa then begin
+			// Decoded into a binary of its own, which is what the frame plays.
+			rec.pcm := MakeBinary(logic:Samples(format, format.bytes - kHeaderBytes) * 2, 'samples);
+			rec.frame.samples := rec.pcm;
+			rec.frame.compressionType := 6;
+			rec.frame.dataType := k16Bit;
+		end;
+		if format.ima then begin
+			// As the ROM's own frames for the codec have it (its recording qualities).
+			rec.frame.sndFrameType := 'codec;
+			rec.frame.codecName := "TIMACodec";
+			rec.frame.bufferSize := 10240;
+			rec.frame.bufferCount := 4;
+			rec.frame.compressionType := 6;
+			rec.frame.dataType := k16Bit;
+		end;
 		rec;
 	end,
 

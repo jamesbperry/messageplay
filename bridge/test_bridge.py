@@ -103,6 +103,100 @@ class Encoding(unittest.TestCase):
         quiet = mp.encode(range(-100, 101, 8), "mu", 1.0, None)
         self.assertEqual(len(set(quiet)), len(quiet))      # 8-bit would say 3 things here
 
+    def ima_decode(self, data):
+        """As the Newton's TIMACodec does: the first packet's header is believed, the
+        rest are passed over, and the decoder runs on from where it stood."""
+        out = []
+        head = data[0] << 8 | data[1]
+        at = (head & 0xFF80) - (65536 if head & 0x8000 else 0)
+        index = head & 0x7F
+        for start in range(0, len(data), 34):
+            for byte in data[start + 2:start + 34]:
+                for nibble in (byte & 15, byte >> 4):
+                    step = mp.IMA_STEPS[index]
+                    moved = step >> 3
+                    if nibble & 4: moved += step
+                    if nibble & 2: moved += step >> 1
+                    if nibble & 1: moved += step >> 2
+                    at = max(-32768, min(32767, at - moved if nibble & 8 else at + moved))
+                    index = max(0, min(88, index + mp.IMA_TURNS[nibble & 7]))
+                    out.append(at)
+        return out
+
+    def test_adpcm_comes_back_as_it_went(self):
+        source = sine(441, 0.5, 12000.0, 21600)
+        encoder = mp.ImaEncoder()
+        data = b"".join(encoder.feed(source[i:i + 500], 1.0) for i in range(0, len(source), 500))
+        data += encoder.finish()
+        self.assertEqual(len(data) % 34, 0)
+        self.assertEqual(len(data) // 34, -(-len(source) // 64))
+        back = self.ima_decode(data)
+        noise = sum((a - b) ** 2 for a, b in zip(source[300:], back[300:]))
+        power = sum(a * a for a in source[300:])
+        self.assertGreater(10 * math.log10(power / noise), 35)      # decibels
+
+    def test_adpcm_silence_is_zeros(self):
+        self.assertEqual(mp.ImaEncoder().feed([0.0] * 128, 1.0), bytes(68))
+
+    QOA_SCALES = (1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048)
+
+    def qoa_decode(self, block):
+        """A block as qoaformat.org's decoder has it."""
+        values = struct.unpack(">8h", block[:16])
+        history, weights = list(values[:4]), list(values[4:])
+        out = []
+        for start in range(16, len(block), 8):
+            word = int.from_bytes(block[start:start + 8], "big")
+            scale = self.QOA_SCALES[word >> 60]
+            sizes = ((3 * scale + 2) >> 2, (5 * scale + 1) >> 1, (9 * scale + 1) >> 1, 7 * scale)
+            for i in range(20):
+                q = word >> (57 - 3 * i) & 7
+                step = -sizes[q >> 1] if q & 1 else sizes[q >> 1]
+                made = max(-32768, min(32767, (sum(h * w for h, w in zip(history, weights)) >> 13) + step))
+                weights = [w + (-(step >> 4) if h < 0 else step >> 4) for h, w in zip(history, weights)]
+                history = history[1:] + [made]
+                out.append(made)
+        return out
+
+    def newton_qoa(self, block):
+        """The same block through the Newton's decoder (newton/native/qoa.c), built for
+        this computer."""
+        import ctypes, subprocess, tempfile
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "newton", "native", "qoa.c")
+        built = os.path.join(tempfile.mkdtemp(prefix="messageplay-test-"), "qoa_decode.so")
+        subprocess.run(["cc", "-O2", "-DHOST_TEST", "-shared", "-fPIC", "-o", built, source], check=True)
+        slices = (len(block) - 16) // 8
+        out = ctypes.create_string_buffer(slices * 40)
+        ctypes.CDLL(built).qoa_decode_host(block, slices, (ctypes.c_int * 16)(*self.QOA_SCALES), out)
+        return list(struct.unpack(">%dh" % (slices * 20), out.raw))
+
+    def test_qoa_comes_back_as_it_went_and_the_newtons_decoder_agrees(self):
+        source = sine(441, 0.6, 12000.0, 21600)
+        source = [a + b for a, b in zip(source, sine(3000, 0.6, 4000.0, 21600))]
+        encoder = mp.QoaEncoder(50)                 # blocks of 1000 samples
+        data = b"".join(encoder.feed(source[i:i + 700], 1.0) for i in range(0, len(source), 700))
+        self.assertEqual(len(data), 12 * (16 + 50 * 8))
+        last = encoder.finish()
+        self.assertEqual(len(last), 16 + 48 * 8)    # 960 samples were left
+        blocks = [data[i:i + 416] for i in range(0, len(data), 416)] + [last]
+        back = []
+        for block in blocks:
+            back += self.qoa_decode(block)
+        self.assertEqual(len(back), len(source))
+        noise = sum((a - b) ** 2 for a, b in zip(source[300:], back[300:]))
+        power = sum(a * a for a in source[300:])
+        self.assertGreater(10 * math.log10(power / noise), 30)      # decibels
+        newton = []
+        for block in blocks:
+            newton += self.newton_qoa(block)
+        self.assertEqual(newton, back)
+
+    def test_qoa_loud_noise_does_not_run_wild(self):
+        noise = random.Random(7)
+        source = [noise.uniform(-32768, 32767) for _ in range(4000)]
+        block = mp.QoaEncoder(200).feed(source, 1.0)
+        self.assertEqual(self.newton_qoa(block), self.qoa_decode(block))
+
     def test_gain(self):
         self.assertEqual(mp.encode([1000], 16, 2.0, None), struct.pack(">h", 2000))
 
@@ -278,6 +372,44 @@ class Serving(unittest.TestCase):
         n.play(0.5)
         kind, payload, flags = n.read()             # the silence in front
         self.assertEqual((kind, payload), (mp.AUDIO, b"\xff" * 504))
+
+    def test_adpcm_newtons_get_the_header_last(self):
+        hello = b"MPLAY 1 21600 ima %d 6 0\n" % (8 + 34 * 16)
+        self.newton = n = ANewton(hello=hello, lead=2.0)
+        first = b""
+        while len(first) < n.size:
+            first += n.sock.recv(n.size - len(first))
+        self.assertEqual(first[-8:-3], b"M\x04\x00\x0c\x00")       # the name, 12 bytes
+        self.assertEqual(first[:12], b"Test Newton\0")
+        n.play(0.5)
+        sound = b""
+        while len(sound) < n.size:
+            sound += n.sock.recv(n.size - len(sound))
+        self.assertEqual(sound[-8:-3], b"M\x01\x02\x20\x00")       # sound, 544 bytes
+        self.assertGreater(len(set(sound[:544])), 8)
+
+    def test_adpcm_blocks_must_hold_whole_packets(self):
+        self.newton = ANewton(hello=b"MPLAY 1 21600 ima 2176 6 0\n")
+        self.assertEqual(self.newton.sock.recv(10), b"")
+
+    def test_qoa_newtons_get_whole_blocks(self):
+        size = 8 + 16 + 8 * 50
+        self.newton = n = ANewton(hello=b"MPLAY 1 21600 qoa %d 6 0\n" % size)
+        n.read()
+        n.play(0.5)
+        seen = []
+        while not seen or not seen[-1][2] & mp.START_NOW:
+            seen.append(n.read())
+        self.assertEqual(seen[0][1], bytes(416))    # the silence in front
+        for kind, payload, flags in seen:
+            self.assertEqual(kind, mp.AUDIO)
+            self.assertEqual((len(payload) - 16) % 8, 0)
+        loud = [payload for kind, payload, flags in seen if payload != bytes(len(payload))]
+        self.assertGreater(len(loud), 8)
+
+    def test_qoa_blocks_must_hold_whole_slices(self):
+        self.newton = ANewton(hello=b"MPLAY 1 21600 qoa 1660 6 0\n")
+        self.assertEqual(self.newton.sock.recv(10), b"")
 
     def test_eight_bit_newtons_get_bytes(self):
         self.newton = n = ANewton(hello=b"MPLAY 1 11025 8 512 6 0\n", lead=2.0)
