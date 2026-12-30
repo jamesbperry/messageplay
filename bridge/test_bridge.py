@@ -81,6 +81,113 @@ class Resampling(unittest.TestCase):
         self.assertAlmostEqual(counts[2] / counts[1], 1 / 1.02, delta=0.002)
 
 
+# The app's ADPCM formats are off for now (newton/src/logic.ns), and so are the tests of
+# what the bridge does for them. The code is all still here.
+ADPCM = False
+adpcm = unittest.skipUnless(ADPCM, "ADPCM is off for now")
+
+
+class KeepingTime(unittest.TestCase):
+    """Timing, told what a Newton with blocks of 0.19 s would say."""
+
+    BLOCK = 0.19
+    TARGET = 1.1
+
+    def run_newton(self, seconds, clock=1.0, late=0.0, jitter=0.0, timing=None):
+        """A Newton whose clock runs `clock` times as fast as it said, for `seconds`.
+        Returns the timing, the bends it asked for and the blocks it left out."""
+        timing = timing or mp.Timing(self.BLOCK, self.TARGET)
+        scatter = random.Random(7)
+        bends, skips = [], []
+        content = self.TARGET + late
+        when = 100.0
+        for count in range(1, int(seconds / self.BLOCK)):
+            step = self.BLOCK / clock
+            when += step
+            # While it played a block, a block's worth came in at the rate last asked for.
+            bend = timing.bend(step)
+            content += step / (1.0 + bend) - self.BLOCK
+            skip = timing.ack(when + scatter.random() * jitter, count, content + scatter.random() * jitter)
+            content -= skip * self.BLOCK
+            bends.append(bend)
+            skips.append(skip)
+        return timing, bends, skips
+
+    def test_a_newton_on_time_is_left_alone(self):
+        timing, bends, skips = self.run_newton(120.0, jitter=0.02)
+        self.assertEqual(sum(skips), 0)
+        self.assertLess(max(abs(b) for b in bends), 0.0005)
+
+    def test_the_rate_is_never_moved_far_to_be_on_time(self):
+        for late in (-0.5, -0.2, 0.2):
+            timing, bends, skips = self.run_newton(60.0, late=late)
+            self.assertEqual(sum(skips), 0)
+            self.assertLessEqual(max(abs(b) for b in bends), mp.MOST_TRIM + 1e-9)
+            self.assertEqual(bends[-1] > 0, late > 0)       # late: less of the same sound
+
+    def test_sound_that_is_late_is_left_out_once(self):
+        timing, bends, skips = self.run_newton(30.0, late=0.6)
+        self.assertEqual(sum(skips), 3)                     # 0.57 s of it
+        self.assertEqual(len([s for s in skips if s]), 1)
+        self.assertLess(skips.index(3), 6)                  # within a second
+        self.assertLessEqual(max(abs(b) for b in bends), mp.MOST_TRIM + 1e-9)
+
+    def test_a_stream_that_starts_a_little_late_is_left_so(self):
+        timing = mp.Timing(self.BLOCK, self.TARGET)
+        timing.begin()
+        timing, bends, skips = self.run_newton(30.0, late=0.4, timing=timing)
+        self.assertEqual(sum(skips), 0)
+        self.assertAlmostEqual(timing.target, self.TARGET + 0.4, delta=0.01)
+        self.assertLess(max(abs(b) for b in bends), 0.0001)
+        # But no later than half a second: the rest is left out.
+        timing.begin()
+        timing, bends, skips = self.run_newton(30.0, late=1.0, timing=timing)
+        self.assertEqual(sum(skips), 3)
+        self.assertAlmostEqual(timing.target, self.TARGET + mp.START_LATE)
+
+    def test_one_late_word_is_not_late_sound(self):
+        timing = mp.Timing(self.BLOCK, self.TARGET)
+        for count in range(1, 40):
+            content = self.TARGET + (0.5 if count % 5 == 0 else 0.0)
+            self.assertEqual(timing.ack(100.0 + count * self.BLOCK, count, content), 0)
+
+    def test_a_clock_that_is_not_what_it_said_is_measured_and_followed(self):
+        for clock in (0.982, 1.004):
+            timing, bends, skips = self.run_newton(40.0, clock=clock, jitter=0.01)
+            self.assertAlmostEqual(timing.measured, clock, delta=0.0005)
+            self.assertAlmostEqual(timing.ratio, clock, delta=0.004)
+            timing, bends, skips = self.run_newton(60.0, clock=clock, jitter=0.01, timing=timing)
+            self.assertAlmostEqual(bends[-1], 1 / clock - 1, delta=mp.MOST_TRIM + 0.0003)
+
+    def test_the_newton_is_told_what_its_clock_was_found_to_be(self):
+        timing, bends, skips = self.run_newton(30.0, clock=1.002, jitter=0.01)
+        self.assertIsNone(timing.found(21600, 21600))       # measured, not yet followed
+        timing, bends, skips = self.run_newton(60.0, clock=1.002, jitter=0.01, timing=timing)
+        self.assertAlmostEqual(timing.found(21600, 21600), 21643, delta=1)
+        self.assertIsNone(timing.found(21600, 21643.4))     # told already, near enough
+        self.assertIsNone(timing.found(24000, 24000))       # beyond what a hello may say
+        timing, bends, skips = self.run_newton(60.0, jitter=0.01)
+        self.assertIsNone(timing.found(21600, 21600))       # as it said: nothing to tell
+        self.assertEqual(timing.found(21600, 21643), 21600) # unless it had been told otherwise
+
+    def test_a_clock_is_not_believed_at_once(self):
+        timing, bends, skips = self.run_newton(mp.CLOCK_SECONDS - 1.0, clock=1.01)
+        self.assertIsNone(timing.measured)
+        self.assertEqual(timing.ratio, 1.0)
+
+    def test_a_silence_is_not_part_of_the_clock(self):
+        timing = mp.Timing(self.BLOCK, self.TARGET)
+        when = 100.0
+        for count in range(1, 400):
+            when += self.BLOCK + (0.8 if count % 60 == 0 else 0.0)      # it ran out now and then
+            timing.ack(when, count, self.TARGET)
+        self.assertIsNone(timing.measured)                  # never 20 s unbroken
+        for count in range(400, 600):
+            when += self.BLOCK
+            timing.ack(when, count, self.TARGET)
+        self.assertAlmostEqual(timing.measured, 1.0, delta=0.0001)
+
+
 class Encoding(unittest.TestCase):
     def test_sixteen_bits_high_byte_first_and_clipped(self):
         self.assertEqual(mp.encode([0, 1, -1, 258, 40000, -40000], 16, 1.0, None),
@@ -123,6 +230,7 @@ class Encoding(unittest.TestCase):
                     out.append(at)
         return out
 
+    @adpcm
     def test_adpcm_comes_back_as_it_went(self):
         source = sine(441, 0.5, 12000.0, 21600)
         encoder = mp.ImaEncoder()
@@ -135,6 +243,7 @@ class Encoding(unittest.TestCase):
         power = sum(a * a for a in source[300:])
         self.assertGreater(10 * math.log10(power / noise), 35)      # decibels
 
+    @adpcm
     def test_adpcm_silence_is_zeros(self):
         self.assertEqual(mp.ImaEncoder().feed([0.0] * 128, 1.0), bytes(68))
 
@@ -199,6 +308,162 @@ class Encoding(unittest.TestCase):
 
     def test_gain(self):
         self.assertEqual(mp.encode([1000], 16, 2.0, None), struct.pack(">h", 2000))
+
+
+class Spectrum(unittest.TestCase):
+    """The Newton's spectrum (newton/native/spectrum.c), built for this computer and
+    given the tables the app gives it, from newton/src/logic.ns."""
+
+    WORDS = 2 * 512 + 4 * 32 + 1        # the state: see ST_WORDS
+    SHOWN = 2 * 512                     # where in it the bars' levels are
+    WIDTH, HEIGHT, ROW_BYTES = 296, 248, 40
+    LEFT, PITCH, BAR, ROWS, ROW_PITCH, SEG = 9, 14, 12, 41, 6, 4    # logic.ns's VisualLayout for that
+
+    @classmethod
+    def setUpClass(cls):
+        import ctypes, re, subprocess, tempfile
+        here = os.path.dirname(os.path.abspath(__file__))
+        source = os.path.join(here, "..", "newton", "native", "spectrum.c")
+        built = os.path.join(tempfile.mkdtemp(prefix="messageplay-test-"), "spectrum.so")
+        subprocess.run(["cc", "-O2", "-DHOST_TEST", "-shared", "-fPIC", "-o", built, source], check=True)
+        cls.library = ctypes.CDLL(built)
+        with open(os.path.join(here, "..", "newton", "src", "logic.ns")) as file:
+            logic = file.read()
+
+        def table(name):
+            return [int(v) for v in re.search(name + r": \[([^\]]*)\]", logic).group(1).replace(",", " ").split()]
+        cls.sines, cls.steps, cls.edges = table("sines"), table("imaSteps"), table("bandEdges")
+        cls.bands = len(cls.edges) - 1
+
+    def setUp(self):
+        import ctypes
+        self.state = (ctypes.c_int * self.WORDS)()
+        self.bits = ctypes.create_string_buffer(self.ROW_BYTES * self.HEIGHT)
+
+    def picture(self, sound, ima=False):
+        """One call: the tallest bar in segments. The levels are then in self.state."""
+        import ctypes
+        def refs(values):                # as a Newton's array of integers has them
+            return (ctypes.c_uint * len(values))(*[v * 4 for v in values])
+        to = (ctypes.c_uint * 8)(self.ROW_BYTES, self.HEIGHT, self.LEFT, self.PITCH, self.BAR,
+                                 self.ROWS, self.ROW_PITCH, self.SEG)
+        return self.library.spectrum_host(sound, refs(self.sines), refs(self.steps) if ima else None,
+                                          refs(self.edges), self.bands, self.state, self.bits, to)
+
+    def levels(self):
+        return list(self.state[self.SHOWN:self.SHOWN + self.bands])
+
+    def lit(self, x, y):
+        return bool(self.bits.raw[y * self.ROW_BYTES + x // 8] & (0x80 >> x % 8))
+
+    def bar_height(self, band):
+        """Lit rows of points in the middle of a band's bar."""
+        x = self.LEFT + band * self.PITCH + self.BAR // 2
+        return sum(self.lit(x, y) for y in range(self.HEIGHT))
+
+    def reference(self, samples):
+        """What the levels should be, in floating point: 16 log2 of each band's energy."""
+        windowed = [v * (0.5 - 0.5 * math.cos(2 * math.pi * n / 512)) for n, v in enumerate(samples)]
+        out = []
+        for lo, hi in zip(self.edges, self.edges[1:]):
+            energy = 0.0
+            for k in range(lo, hi):
+                re = sum(v * math.cos(2 * math.pi * k * n / 512) for n, v in enumerate(windowed)) / 512
+                im = sum(v * math.sin(2 * math.pi * k * n / 512) for n, v in enumerate(windowed)) / 512
+                energy += re * re + im * im
+            out.append(16 * math.log2(energy) + 512 if energy > 0 else 0)
+        return out
+
+    @staticmethod
+    def pcm(samples):
+        return struct.pack(">512h", *[max(-32768, min(32767, int(round(v)))) for v in samples[:512]])
+
+    def band_of(self, hertz, rate=21600):
+        k = hertz * 512 / rate
+        return max(b for b in range(self.bands) if self.edges[b] <= k)
+
+    def test_levels_are_those_of_a_real_transform(self):
+        noise = random.Random(3)
+        sounds = {
+            "tones": [a + b + c for a, b, c in zip(sine(200, 0.03, 9000.0, 21600), sine(1300, 0.03, 3000.0, 21600),
+                                                   sine(6100, 0.03, 500.0, 21600))],
+            "noise": [noise.uniform(-20000, 20000) for _ in range(512)],
+            "as loud as can be": [32767 if n // 20 % 2 else -32768 for n in range(512)],
+            "quiet": sine(700, 0.03, 40.0, 21600),
+        }
+        for name, sound in sounds.items():
+            with self.subTest(name):
+                self.setUp()
+                sound = [float(int(round(v))) for v in sound[:512]]
+                self.picture(self.pcm(sound))
+                want = self.reference(sound)
+                loudest = max(want)
+                for band, (got, wanted) in enumerate(zip(self.levels(), want)):
+                    if wanted > loudest - 200:          # within 37 dB of the loudest
+                        self.assertLess(abs(got - wanted), 8, "band %d" % band)     # 1.5 dB
+                    else:
+                        self.assertLess(got, loudest - 150, "band %d" % band)
+
+    def test_a_tone_is_one_tall_bar(self):
+        tall = self.picture(self.pcm(sine(1000, 0.03, 8000.0, 21600)))
+        band = self.band_of(1000)
+        self.assertEqual(tall, self.ROWS)                   # the top follows the loudest
+        levels = self.levels()
+        self.assertEqual(levels.index(max(levels)), band)
+        self.assertEqual(self.bar_height(band), self.ROWS * self.SEG)
+        for other in range(self.bands):
+            if abs(other - band) > 2:
+                self.assertEqual(self.bar_height(other), 0, "band %d" % other)
+        # Nothing outside the bars, and the gaps between segments are left white.
+        x = self.LEFT + band * self.PITCH
+        self.assertFalse(self.lit(x - 1, self.HEIGHT - 1) or self.lit(x + self.BAR, self.HEIGHT - 1))
+        self.assertTrue(self.lit(x, self.HEIGHT - 1) and self.lit(x + self.BAR - 1, self.HEIGHT - 1))
+        self.assertTrue(self.lit(x, self.HEIGHT - self.SEG))
+        self.assertFalse(self.lit(x, self.HEIGHT - self.SEG - 1))
+        self.assertFalse(self.lit(x, self.HEIGHT - self.ROW_PITCH * self.ROWS - 1))
+
+    def test_low_and_high_tones_are_at_the_ends(self):
+        self.picture(self.pcm(sine(42.1875, 0.03, 8000.0, 21600)))
+        self.assertEqual(self.levels().index(max(self.levels())), 0)
+        self.setUp()
+        self.picture(self.pcm(sine(9000, 0.03, 8000.0, 21600)))
+        self.assertEqual(self.levels().index(max(self.levels())), self.bands - 1)
+
+    @adpcm
+    def test_adpcm_shows_what_the_samples_would(self):
+        sound = [a + b for a, b in zip(sine(300, 0.2, 9000.0, 21600), sine(2500, 0.2, 4000.0, 21600))]
+        packets = mp.ImaEncoder().feed(sound, 1.0)
+        start = 20                                          # packets in: the encoder has settled
+        self.picture(packets[start * 34:(start + 8) * 34], ima=True)
+        got = self.levels()
+        want = self.reference(sound[start * 64:start * 64 + 512])
+        for band in (self.band_of(300), self.band_of(2500)):
+            self.assertLess(abs(got[band] - want[band]), 8, "band %d" % band)
+        self.assertEqual(got.index(max(got)), self.band_of(300))
+
+    def test_quiet_music_fills_less_and_silence_nothing(self):
+        self.assertEqual(self.picture(self.pcm(sine(1000, 0.03, 8000.0, 21600))), self.ROWS)
+        # 30 dB quieter at once: the top has not come down, so the bar is lower.
+        quiet = self.picture(self.pcm(sine(3000, 0.03, 250.0, 21600)))
+        self.assertTrue(0 < self.state[self.SHOWN + self.band_of(3000)])
+        self.assertLess(self.bar_height(self.band_of(3000)), self.ROWS * self.SEG // 2)
+        # The loud bar falls a little each picture, its cap more slowly, to nothing.
+        last = self.bar_height(self.band_of(1000))
+        self.assertTrue(0 < last < self.ROWS * self.SEG)
+        tall = quiet
+        for _ in range(200):
+            tall = self.picture(None)
+            now = self.bar_height(self.band_of(1000))
+            self.assertLessEqual(now, last + self.SEG)      # the cap is one segment more
+            last = now
+        self.assertEqual(tall, 0)
+        self.assertEqual(self.bits.raw, bytes(len(self.bits.raw)))
+
+    def test_silent_samples_are_silence(self):
+        self.assertEqual(self.picture(bytes(1024)), 0)
+        if ADPCM:
+            self.assertEqual(self.picture(bytes(272), ima=True), 0)
+        self.assertEqual(self.bits.raw, bytes(len(self.bits.raw)))
 
 
 class Metadata(unittest.TestCase):
@@ -269,6 +534,13 @@ class ANewton:
                 return seen
         raise AssertionError("no block of kind %d" % wanted)
 
+    def read_to_the_end(self):
+        """A stream's blocks, to the one that says no more is coming."""
+        seen = [self.read()]
+        while len(seen) < 2 or not seen[-1][2] & mp.START_NOW:
+            seen.append(self.read())
+        return seen
+
     def nothing_comes(self, seconds=0.4):
         self.sock.settimeout(seconds)
         try:
@@ -298,6 +570,15 @@ class Serving(unittest.TestCase):
         self.newton = ANewton()
         kind, payload, flags = self.newton.read()
         self.assertEqual((kind, payload), (mp.IDLE, b"Test Newton\0"))
+
+    def test_a_newer_hello_is_served_too(self):
+        self.newton = ANewton(hello=b"MPLAY 2 21643 qoa 1656 6 1\n")
+        self.assertEqual(self.newton.read()[0], mp.IDLE)
+        self.assertEqual(self.newton.client.version, 2)
+
+    def test_one_newer_still_is_not(self):
+        self.newton = ANewton(hello=b"MPLAY 3 21600 qoa 1656 6 1\n")
+        self.assertEqual(self.newton.sock.recv(10), b"")
 
     def test_a_bad_hello_is_shown_the_door(self):
         self.newton = ANewton(hello=b"GET / HTTP/1.0\n")
@@ -335,9 +616,7 @@ class Serving(unittest.TestCase):
         self.newton = n = ANewton(hello=b"MPLAY 1 22050 16 1024 6 0\n")   # takes all it is sent
         n.read()
         n.play(0.5)
-        seen = []
-        while not seen or not seen[-1][2] & mp.START_NOW:
-            seen.append(n.read())
+        seen = n.read_to_the_end()
         self.assertTrue(all(kind == mp.AUDIO for kind, payload, flags in seen))
         self.assertLess(len(seen[-1][1]), 1016)     # the last one is not full
         total = sum(len(payload) for kind, payload, flags in seen) / 2 / 22050
@@ -356,6 +635,44 @@ class Serving(unittest.TestCase):
         n.play(0.3)
         self.assertEqual(n.read()[0], mp.AUDIO)
 
+    def test_a_stream_whose_opening_is_all_there_starts_at_once(self):
+        self.newton = n = ANewton()
+        n.read()
+        n.play(0.5)                                 # with the silence in front, more than fills it
+        self.assertEqual(n.read()[2], mp.START_NOW)
+        self.assertEqual(n.read()[2], 0)
+
+    def test_one_that_comes_as_it_is_played_fills_the_newton_first(self):
+        self.newton = n = ANewton(hello=b"MPLAY 1 21600 qoa 1656 6 1\n", lead=2.0)
+        n.read()
+        for _ in range(12):                         # 0.6 s, as a clock would have it
+            n.play(0.05)
+            time.sleep(0.05)
+        self.assertEqual(n.read()[2], 0)
+
+    def test_a_newton_that_fell_behind_is_not_sent_what_would_be_late(self):
+        self.newton = n = ANewton(hello=b"MPLAY 1 21600 qoa 1656 6 1\n", lead=2.0)
+        n.read()
+        n.play(1.0)
+        for _ in range(5):
+            n.read()
+        for _ in range(4):                          # it plays four, as the sound comes
+            n.sock.sendall(b"k")
+            n.play(0.05)
+            time.sleep(0.05)
+        for _ in range(3):                          # then nothing, while two seconds more come
+            n.play(0.65)
+        for _ in range(4):                          # which fills it again
+            n.read()
+        time.sleep(0.6)
+        # 3.15 s is 16 blocks and a short one: 9 are sent and 7 wait. It plays four
+        # more, each with far too much behind it; at the fourth the bridge leaves out
+        # three, half a second, and the one block left is the fourth it is sent.
+        for _ in range(4):
+            n.sock.sendall(b"k")
+            self.assertEqual(n.read()[2], 0)
+        self.assertEqual(n.read()[2], mp.START_NOW)     # the short one: no more is coming
+
     def bridge_flush(self, n):
         n.bridge.flush()
 
@@ -373,6 +690,7 @@ class Serving(unittest.TestCase):
         kind, payload, flags = n.read()             # the silence in front
         self.assertEqual((kind, payload), (mp.AUDIO, b"\xff" * 504))
 
+    @adpcm
     def test_adpcm_newtons_get_the_header_last(self):
         hello = b"MPLAY 1 21600 ima %d 6 0\n" % (8 + 34 * 16)
         self.newton = n = ANewton(hello=hello, lead=2.0)
@@ -388,6 +706,7 @@ class Serving(unittest.TestCase):
         self.assertEqual(sound[-8:-3], b"M\x01\x02\x20\x00")       # sound, 544 bytes
         self.assertGreater(len(set(sound[:544])), 8)
 
+    @adpcm
     def test_adpcm_blocks_must_hold_whole_packets(self):
         self.newton = ANewton(hello=b"MPLAY 1 21600 ima 2176 6 0\n")
         self.assertEqual(self.newton.sock.recv(10), b"")
@@ -397,9 +716,7 @@ class Serving(unittest.TestCase):
         self.newton = n = ANewton(hello=b"MPLAY 1 21600 qoa %d 6 0\n" % size)
         n.read()
         n.play(0.5)
-        seen = []
-        while not seen or not seen[-1][2] & mp.START_NOW:
-            seen.append(n.read())
+        seen = n.read_to_the_end()
         self.assertEqual(seen[0][1], bytes(416))    # the silence in front
         for kind, payload, flags in seen:
             self.assertEqual(kind, mp.AUDIO)

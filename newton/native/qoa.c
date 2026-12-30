@@ -15,20 +15,7 @@
 //   bytes 8-15   the four weights, likewise
 //   then slices
 
-typedef unsigned int u32;
-typedef int s32;
-typedef unsigned char u8;
-
-static inline u32 be32(const u8 *p)
-{
-    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
-}
-
-static inline s32 be16s(const u8 *p)
-{
-    s32 v = ((s32)p[0] << 8) | (s32)p[1];
-    return v >= 32768 ? v - 65536 : v;
-}
+#include "newton.h"
 
 // Decodes `slices` slices after the 16 bytes of state at `in` into 20 samples each at
 // `out`, 16 bits, high byte first. scale(i) is the size of slice step i.
@@ -81,32 +68,7 @@ void qoa_decode_host(const u8 *in, u32 slices, const s32 *scales, u8 *out)
 
 #else
 
-// ---- The Newton's side (layout from Apple's objects.h)
-//
-// Ref: 32 bits. Low bits 00 = integer (value * 4); 01 = pointer to an object, plus 1.
-// Object: word 0 = size in bytes (top 24 bits) and flags (low 8); word 1 = collector's;
-// word 2 = class; contents from word 3.
-// Arguments arrive as RefArg, a pointer to a pointer to the Ref.
-
-typedef u32 Ref;
-typedef Ref **RefArg;
-
-#define NILREF 2u
-#define OBJ_SLOTTED 0x01u    // array or frame, not binary
-#define OBJ_FRAME 0x02u      // frame, not array
-#define OBJ_FORWARD 0x20u    // moved: word 2 is the Ref of the new object
-
-// The object a Ref points to, following forwards; 0 if it is not a pointer.
-static inline u32 *object(Ref r)
-{
-    for (;;) {
-        u32 *o;
-        if ((r & 3) != 1) return 0;
-        o = (u32 *)(r - 1);
-        if (!(o[0] & OBJ_FORWARD)) return o;
-        r = o[2];
-    }
-}
+// ---- The Newton's side
 
 // QoaDecode(block, offset, slices, scales, samples): the package's entry point.
 //

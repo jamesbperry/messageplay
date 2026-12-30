@@ -36,13 +36,20 @@ app connects when the slip closes, and from then on whenever it is opened; if th
 connection drops it tries again every five seconds. It needs Newton Internet Enabler and
 a working internet setup.
 
-Settings has "Keep a log" (off unless ticked; Menu, Log shows it) and the sound format:
+The slider in the bar along the bottom is the Newton's own volume, the one its Sound
+preferences show: ten steps of 3 dB, and silence at the left end.
+
+Settings has "Keep a log" (off unless ticked; Menu, Log shows it) and the sound format,
+of which one is offered for now:
 
 | Format | Bytes a second | |
 | --- | --- | --- |
-| 21.6 kHz, ADPCM | 11,475 | the best: full treble, decoded by the Newton's own codec |
-| 16 kHz, ADPCM | 8,500 | lighter, a little less treble |
-| 21.6 kHz, QOA | 8,760 | full treble in fewer bytes than either; decoded by machine code the app brings |
+| 21.6 kHz, QOA | 8,760 | full treble; decoded by machine code the app brings |
+
+Two ADPCM formats (21.6 and 16 kHz, decoded by the Newton's own codec) are still in the
+app and the bridge, but switched off and not tested: `off: true` in
+`newton/src/logic.ns`, `ADPCM = False` in `bridge/test_bridge.py`, and the list of
+formats in `newton/test-emulator.sh`.
 
 On the network: the Newton must be able to open a TCP connection to the bridge's port
 5460, so a router or firewall between them needs a rule for it. The sender (Mac, phone)
@@ -60,13 +67,13 @@ saying why, if it cannot.
 ## Developing
 
     newton/build.sh               # src/*.ns -> build/MessagePlay.pkg, and a copy in ~/Newton
-    newton/native-build.sh        # native/qoa.c -> src/native.ns; only after changing the C
+    newton/native-build.sh        # native/*.c -> src/native.ns; only after changing the C
     newton/test.sh                # the app's logic, in newt64; prints ALL PASSED
     python3 bridge/test_bridge.py # the bridge
     bin/newton start              # a headless Newton (Einstein), its sound going to a file
     bin/newton app                # build, install and open the app in it
     bin/newton bridge 127.0.0.1   # set the bridge's address and open the app
-    newton/test-emulator.sh       # 90 seconds: tone through bridge and app, checked in what the Newton played
+    newton/test-emulator.sh       # a minute: tone through bridge and app, checked in what the Newton played and showed
 
 `bin/newton` and the build come from [optickit](../optickit); see `CLAUDE.md` for what
 they need. `PROTOCOL.md` describes what the bridge and the app say to each other.
@@ -74,14 +81,22 @@ they need. `PROTOCOL.md` describes what the bridge and the app say to each other
 ## What is known to work, and what is not
 
 Tested in the Einstein emulator only, with a real AirPlay sender (pyatv) and with test
-tones: all three formats play unbroken, a flush drops what is queued, titles show,
+tones: the sound plays unbroken, a flush drops what is queued, titles show,
 and the app reconnects by itself. On a real MessagePad, plain 16-bit sound at 22 kHz
 (44,000 bytes a second) was just more than it kept up with, and plain 8-bit hissed; the
 formats above replace both, and have been heard only in the emulator, which runs Newton
 OS's own codec and rate conversion but not a Newton's sound hardware. Things to watch for:
 
-- The speaker's true sample rate. The bridge measures how fast the Newton takes sound and
-  bends the rate to match (up to 3% either way), so a small difference is absorbed.
+- The speaker's true sample rate. The bridge measures how fast the Newton takes sound
+  (over the first 20 seconds, then for as long as it plays) and resamples to that, up to
+  3% either way; `--verbose` shows it as "its clock". It tells the app, which keeps
+  it for next time and shows it in Settings as "Speaker clock", in bold when it is not
+  what the app set out with. Pitch is otherwise left alone: to
+  stay on time the rate moves by 0.1% at most. Until a clock far from what the app said
+  has been measured, the first half minute may run out of sound or skip.
+- When the Newton runs out of sound it is silent until it is full again, and the sound
+  after would be late by that long. The bridge leaves that much out instead ("fell
+  behind: left out 0.38 s"), so a gap costs a skip and never a change of pitch.
 - While sound plays, the app's screen says how long a block takes to load against how
   long it plays for ("load 60 of 189 ms"). Load near the block's length means the network
   cannot carry that format; choose one with fewer bytes.

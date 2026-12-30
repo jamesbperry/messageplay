@@ -1,25 +1,27 @@
 # What the bridge and the app say to each other
 
 One TCP connection, opened by the Newton to the bridge (port 5460 unless told otherwise).
-Version 1.
+Version 2. The bridge serves version 1 as well, which differs only in having no CLOCK
+block.
 
 ## The Newton's hello
 
 One line of ASCII, ending in a newline:
 
-    MPLAY 1 <rate> <bits> <blockBytes> <poolBlocks> <acks>
+    MPLAY 2 <rate> <bits> <blockBytes> <poolBlocks> <acks>
 
 | Word | Meaning |
 | --- | --- |
-| `1` | the version |
-| `rate` | samples a second the Newton will play, 8000 to 24000. 22026 and 11013 stand for the Newton's true rates, 22026.43172 and 11013.21586. In the Einstein emulator the app says 22431 or 11215, which is how fast that emulator really takes them. |
+| `2` | the version |
+| `rate` | samples a second the Newton will play, 8000 to 24000. 22026 and 11013 stand for the Newton's true rates, 22026.43172 and 11013.21586. In the Einstein emulator the app says 22050 for 21600 and 16333 for 16000, which is how fast that emulator really takes them. Once the bridge has told it otherwise (CLOCK, below) the app says that instead. |
 | `bits` | `16` (signed, high byte first), `mu` (8-bit G.711 mu-law, silence is 255), `ima` (IMA ADPCM, below), `qoa` (QOA, below) or `8` (unsigned, silence is 128) |
 | `blockBytes` | the size of every block the bridge is to send, 256 to 16384, header and all |
 | `poolBlocks` | how many blocks the Newton can hold, 2 to 64 |
 | `acks` | 1 if the Newton will say when it has finished with each block, 0 if not |
 
-The app's formats: `21600 ima 2184`, `16000 ima 1606`, `21600 qoa 1656`: each block about
-188 ms of sound. It holds 6 blocks and starts playing when 5 are queued. The bridge also
+The app's formats: `21600 qoa 1656`, `21600 ima 2184`, `16000 ima 1606`: each block about
+190 ms of sound. It holds 6 blocks and starts playing when 5 are queued, or at once when
+told to (START_NOW, below). The bridge also
 serves `16`, `mu` and `8`, which the app no longer asks for.
 
 A hello the bridge cannot use closes the connection.
@@ -44,6 +46,7 @@ read each straight into a sound buffer without copying:
 | 2 TEXT | title, a zero byte, artist, a zero byte; Mac Roman, `?` for what that cannot say |
 | 3 FLUSH | none. The sender paused, stopped or skipped: drop every block queued. |
 | 4 IDLE | the receiver's name in the AirPlay list, then a zero byte. Sent on connecting and every 3 seconds while there is no sound, so the Newton knows the bridge is there (the app gives up after 20 seconds of nothing). |
+| 5 CLOCK | samples a second the Newton's speaker was found to take, a whole number in ASCII digits, then a zero byte. Only to a version 2 Newton. The app keeps it (if within 3% of what it set out with), says it as `rate` in its next hello, and shows it in Settings. |
 
 ### ADPCM blocks
 
@@ -70,27 +73,54 @@ its own weights to 16 bits at each block's start, as the decoder will read them.
 header is in front, as usual. The Newton decodes with machine code in the package
 (`newton/native/qoa.c`).
 
-Flag bit 0, START_NOW, on an AUDIO block: no more is coming for now, so play what is
-queued without waiting for the pool to fill. A stream's last block has it.
+Flag bit 0, START_NOW, on an AUDIO block: play what is queued without waiting for the
+pool to fill. A stream's last block has it, since no more is coming for now. So has its
+first, when the blocks that fill the pool are made and follow at once: waiting for them
+all to load would make the whole stream late by as long as that takes.
 
 ## From the Newton: acknowledgements
 
 With `acks` 1, the Newton sends one byte (`k`) for each AUDIO block it has finished with,
 played or dropped by a FLUSH. The bridge never has more than `poolBlocks - 1` AUDIO
 blocks out unacknowledged, so the Newton always has a free block to read into, and the
-bridge knows how much sound the Newton holds. TEXT, FLUSH and IDLE blocks are not
+bridge knows how much sound the Newton holds. TEXT, FLUSH, IDLE and CLOCK blocks are not
 acknowledged and not counted.
 
 With `acks` 0 the bridge just writes, and TCP holds it back when the Newton is full.
 
 ## Keeping time
 
-The Newton's speaker is the clock. The bridge resamples to the rate of the hello, watches
-how much sound is waiting (what it holds itself, less the Newton's free room), and bends
-its resampling by up to 3% to keep 0.35 seconds waiting. If more than 1.5 seconds pile up
-it drops some.
+The Newton's speaker is the clock, and the sound's pitch is left alone. The bridge
+resamples to the rate of the hello, and from then on goes by the acknowledgements:
 
-At the start of a stream the Newton needs its pool filled before it plays. From AirPlay,
-shairport-sync is told to hand sound over 1.1 seconds early (`--lead`), and that burst
-fills the pool. A source that runs to the clock (`--tone`, `--stdin`) gets that much
-silence put in front instead.
+- **The Newton's clock.** How fast acknowledgements come, over 20 seconds to three
+  minutes of unbroken sound, is how fast the Newton really plays. The bridge resamples to
+  that, moving to a new measurement slowly. Once it is following a measurement that is a
+  sample a second or more from what the Newton last said or was told, it tells the Newton
+  (CLOCK; no more than once in 30 seconds), which says so in its next hello. The bridge
+  also remembers it itself, until it is stopped, for the next connection from the same
+  address with the same hello.
+- **On time.** Each acknowledgement finds some sound not yet played: in the Newton's
+  blocks, and waiting in the bridge. That much time passes between the bridge being given
+  a sound and its being heard, and the bridge wants it to be the 1.1 seconds that fill
+  the pool less a block and leave 0.35 seconds waiting. While it is a little more or less
+  the bridge makes up to 0.1% less or more of the same sound, which cannot be heard.
+- **Late.** When it is over a quarter of a second more, at four acknowledgements running,
+  the bridge leaves out that many whole blocks of what it has not sent. That happens when
+  the Newton has run out of sound and stood silent, which makes everything after as late
+  as the silence was long. When the Newton has played all it was sent, the bridge leaves
+  out at once whatever it holds beyond what will fill the pool and 0.35 seconds.
+
+If more than 1.5 seconds pile up in the bridge all the same (the connection is not
+taking them), it drops some. With `acks` 0 that is all it does.
+
+At the start of a stream the Newton needs its pool filled. From AirPlay, shairport-sync
+is told to hand sound over 1.1 seconds early (`--lead`), and the rush a stream opens
+with fills the pool. A source that runs to the clock (`--tone`, `--stdin`) gets that much
+silence put in front instead. When the blocks that fill the pool are all made within a
+quarter of a second, the first says START_NOW. An opening that comes no faster than it
+is played has no such word: the pool fills as the sound comes. Nor has any `ima` stream:
+the ROM's codec, started on one block, turns away the blocks queued just after.
+
+A stream that starts up to half a second late all the same (the Newton took that long to
+load its first blocks) is held to where it started, with nothing left out.

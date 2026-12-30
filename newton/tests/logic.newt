@@ -2,6 +2,8 @@
 begin
 local passed := 0, failed := 0;
 local L := MPLogic;
+// The ADPCM formats are off in Settings for now (logic.ns), and their checks with them.
+local adpcm := nil;
 local Same := nil;
 Same := func(a, b)
 begin
@@ -43,34 +45,67 @@ try
 	call Check with ("port zero", L:ParsePort("0"), nil);
 
 	// The hello
-	call Check with ("hello", L:Hello(L:FormatAt(0), nil, 6, true), "MPLAY 1 21600 ima 2184 6 1\n");
-	call Check with ("hello in Einstein", L:Hello(L:FormatAt(0), true, 6, true), "MPLAY 1 21997 ima 2184 6 1\n");
-	call Check with ("hello, lighter", L:Hello(L:FormatAt(1), nil, 6, true), "MPLAY 1 16000 ima 1606 6 1\n");
-	call Check with ("hello, QOA, saying nothing after", L:Hello(L:FormatAt(2), nil, 6, nil), "MPLAY 1 21600 qoa 1656 6 0\n");
+	if adpcm then call Check with ("hello", L:Hello(L.formats[1], 21600, 6, true), "MPLAY 2 21600 ima 2184 6 1\n");
+	if adpcm then call Check with ("hello in Einstein", L:Hello(L.formats[1], 22050, 6, true), "MPLAY 2 22050 ima 2184 6 1\n");
+	if adpcm then call Check with ("hello, lighter", L:Hello(L.formats[2], 16000, 6, true), "MPLAY 2 16000 ima 1606 6 1\n");
+	call Check with ("hello, QOA, saying nothing after", L:Hello(L:FormatAt(0), 21600, 6, nil), "MPLAY 2 21600 qoa 1656 6 0\n");
+	call Check with ("hello with a measured clock", L:Hello(L:FormatAt(0), L:HelloRate(L:FormatAt(0), nil, 21643), 6, true), "MPLAY 2 21643 qoa 1656 6 1\n");
+	// The volume slider
+	call Check with ("the loudest", L:VolumeDb(10), 0);
+	call Check with ("a step down", L:VolumeDb(9), -3);
+	call Check with ("the quietest that is heard", L:VolumeDb(1), -27);
+	call Check with ("silence", L:VolumeDb(0), -100);
+	call Check with ("where the slider stands at the loudest", L:VolumeStep(0), 10);
+	call Check with ("louder than that", L:VolumeStep(6), 10);
+	call Check with ("at -3 dB", L:VolumeStep(-3), 9);
+	call Check with ("at -25 dB, the nearest", L:VolumeStep(-25), 2);
+	call Check with ("at -4 dB, the nearest", L:VolumeStep(-4), 9);
+	call Check with ("at -5 dB, the nearest", L:VolumeStep(-5), 8);
+	call Check with ("at silence", L:VolumeStep(-32768), 0);
+	call Check with ("every place comes back as itself", foreach i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] collect L:VolumeStep(L:VolumeDb(i)), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+	call Check with ("Newton OS 2.0's five volumes", foreach i in [0, 1, 3, 5, 8, 10] collect L:VolumeLevel(i), [0, 0, 1, 2, 3, 4]);
+	call Check with ("and where the slider stands for each", foreach i in [0, 1, 2, 3, 4] collect L:LevelStep(i), [0, 3, 5, 8, 10]);
+	// The speaker's clock
+	call Check with ("the rate set out with", L:StartRate(L:FormatAt(0), nil), 21600);
+	call Check with ("and in Einstein", L:StartRate(L:FormatAt(0), true), 22050);
+	call Check with ("nothing measured", L:HelloRate(L:FormatAt(0), nil, nil), 21600);
+	call Check with ("a measured clock", L:HelloRate(L:FormatAt(0), nil, 21643), 21643);
+	call Check with ("a measured clock in Einstein", L:HelloRate(L:FormatAt(0), true, 22052), 22052);
+	call Check with ("3% off is believed", L:HelloRate(L:FormatAt(0), nil, 22248), 22248);
+	call Check with ("more is not", L:HelloRate(L:FormatAt(0), nil, 22249), 21600);
+	call Check with ("nor less", L:HelloRate(L:FormatAt(0), nil, 20951), 21600);
+	call Check with ("nor what is no number", L:HelloRate(L:FormatAt(0), nil, "21643"), 21600);
+	call Check with ("Settings, nothing measured", L:ClockText(L:FormatAt(0), nil, nil), "Speaker clock: 21600 Hz");
+	call Check with ("Settings, measured the same", L:ClockText(L:FormatAt(0), nil, 21600), "Speaker clock: 21600 Hz");
+	call Check with ("Settings, measured otherwise", L:ClockText(L:FormatAt(0), nil, 21643), "Speaker clock: 21643 Hz, not 21600");
 	call Check with ("three formats", Length(L.formats), 3);
-	call Check with ("a saved format", L:FormatIndex(2), 2);
+	call Check with ("a saved format", L:FormatIndex(0), 0);
+	call Check with ("a saved format that is no longer offered", L:FormatIndex(2), 0);
+	call Check with ("and what plays then", L:FormatAt(1).qoa, true);
+	call Check with ("what Settings lists", L:Offered(), [0]);
 	call Check with ("one saved by a version with more", L:FormatIndex(6), 0);
 	call Check with ("a negative one", L:FormatIndex(-1), 0);
 	call Check with ("none saved", L:FormatIndex(nil), 0);
-	call Check with ("ADPCM samples", L:Samples(L:FormatAt(0), 2176), 4096);
+	if adpcm then call Check with ("ADPCM samples", L:Samples(L.formats[1], 2176), 4096);
 	call Check with ("mu-law samples", L:Samples({bits: 8, mulaw: true}, 2992), 2992);
-	call Check with ("QOA samples", L:Samples(L:FormatAt(2), 1648), 4080);
-	call Check with ("QOA samples of a short block", L:Samples(L:FormatAt(2), 40), 60);
-	call Check with ("QOA with no slice", L:Samples(L:FormatAt(2), 16), 0);
+	call Check with ("QOA samples", L:Samples(L:FormatAt(0), 1648), 4080);
+	call Check with ("QOA samples of a short block", L:Samples(L:FormatAt(0), 40), 60);
+	call Check with ("QOA with no slice", L:Samples(L:FormatAt(0), 16), 0);
 	call Check with ("QOA with nothing", L:Slices(0), 0);
 	call Check with ("QOA scales", Length(L.qoaScales), 16);
 	call Check with ("16-bit samples", L:Samples({bits: 16}, 100), 50);
-	call Check with ("ADPCM's header is last", L:HeaderAt(L:FormatAt(1)), 1598);
-	call Check with ("QOA's is first", L:HeaderAt(L:FormatAt(2)), 0);
-	call Check with ("ADPCM's payload is first", L:PayloadAt(L:FormatAt(0)), 0);
-	call Check with ("QOA's follows its header", L:PayloadAt(L:FormatAt(2)), 8);
-	call Check with ("a format that is not there", L:FormatAt(99).bits, 4);
-	call Check with ("no format", L:FormatAt(nil).bytes, 2184);
+	if adpcm then call Check with ("ADPCM's header is last", L:HeaderAt(L.formats[2]), 1598);
+	call Check with ("QOA's is first", L:HeaderAt(L:FormatAt(0)), 0);
+	if adpcm then call Check with ("ADPCM's payload is first", L:PayloadAt(L.formats[1]), 0);
+	call Check with ("QOA's follows its header", L:PayloadAt(L:FormatAt(0)), 8);
+	call Check with ("a format that is not there", L:FormatAt(99).bits, 3);
+	call Check with ("no format", L:FormatAt(nil).bytes, 1656);
+	call Check with ("QOA is the first", L:FormatAt(0).qoa, true);
 	call Check with ("acks", L:Acks(3), "kkk");
 	call Check with ("no acks", L:Acks(0), "");
 	call Check with ("one ack", L:Acks(1), "k");
-	call Check with ("an ADPCM block's length", L:BlockMs(L:FormatAt(0)), 189);
-	call Check with ("a QOA block's length", L:BlockMs(L:FormatAt(2)), 188);
+	if adpcm then call Check with ("an ADPCM block's length", L:BlockMs(L.formats[1]), 189);
+	call Check with ("a QOA block's length", L:BlockMs(L:FormatAt(0)), 188);
 	call Check with ("load", L:LoadMs(96, 16), 100);
 	call Check with ("no loads", L:LoadMs(0, 0), 0);
 
@@ -81,10 +116,11 @@ try
 		call Check with ("a block of " & f.label & " is even", f.bytes mod 2, 0);
 		call Check with (f.label & ": mu-law is 8 bits", not f.mulaw or f.bits = 8, true);
 		call Check with (f.label & ": the label fits", StrLen(f.label) <= 28, true);
+		call Check with (f.label & ": the name leaves room for the numbers", StrLen(f.name) <= 14, true);
 	end;
 
 	// Headers
-	call Check with ("an ADPCM block is whole packets", (L:FormatAt(0).bytes - 8) mod 34 + (L:FormatAt(1).bytes - 8) mod 34, 0);
+	if adpcm then call Check with ("an ADPCM block is whole packets", (L.formats[1].bytes - 8) mod 34 + (L.formats[2].bytes - 8) mod 34, 0);
 	call Check with ("sound", L:Header(77, 1, 31, 248, 0, 8192).count, 8184);
 	call Check with ("sound's type", L:Header(77, 1, 31, 248, 0, 8192).type, 1);
 	call Check with ("not the last", L:Header(77, 1, 31, 248, 0, 8192).startNow, nil);
@@ -94,12 +130,57 @@ try
 	call Check with ("no such type", L:Header(77, 9, 0, 0, 0, 8192), nil);
 	call Check with ("type zero", L:Header(77, 0, 0, 0, 0, 8192), nil);
 	call Check with ("idle", L:Header(77, 4, 0, 7, 0, 2048).type, 4);
+	call Check with ("the clock", L:Header(77, 5, 0, 6, 0, 2048).type, 5);
+	call Check with ("no type six", L:Header(77, 6, 0, 0, 0, 2048), nil);
 
 	// Starting the channel
 	call Check with ("not with nothing", L:ShouldStart(0, true, 5), nil);
 	call Check with ("not with too few", L:ShouldStart(4, nil, 5), nil);
 	call Check with ("with enough", L:ShouldStart(5, nil, 5), true);
 	call Check with ("with few, when told", L:ShouldStart(1, true, 5), true);
+
+	// The spectrum
+	call Check with ("a quarter turn of sines", Length(L.sines), 129);
+	call Check with ("sines start at nothing", L.sines[0], 0);
+	call Check with ("an eighth of a turn", L.sines[64], 11585);
+	call Check with ("and end at one", L.sines[128], 16384);
+	if adpcm then call Check with ("the ADPCM steps", Length(L.imaSteps), 89);
+	if adpcm then call Check with ("the first step", L.imaSteps[0], 7);
+	if adpcm then call Check with ("the last step", L.imaSteps[88], 32767);
+	call Check with ("twenty bands", Length(L.bandEdges), 21);
+	call Check with ("not the bin that is no pitch", L.bandEdges[0], 1);
+	local rising := true;
+	for i := 1 to Length(L.bandEdges) - 1 do
+		if L.bandEdges[i] <= L.bandEdges[i - 1] then rising := nil;
+	call Check with ("each band has a bin", rising, true);
+	call Check with ("the bands end inside the transform", L.bandEdges[20] <= 256, true);
+	local lay := L:VisualLayout(296, 248);
+	call Check with ("bar to bar", lay.pitch, 14);
+	call Check with ("a bar", lay.bar, 12);
+	call Check with ("the bars are in the middle", lay.left, 9);
+	call Check with ("the bars fit across", lay.left + 20 * lay.pitch <= 296, true);
+	call Check with ("segments", lay.rows, 41);
+	call Check with ("the segments fit", lay.rows * lay.rowPitch <= 248 and lay.seg <= lay.rowPitch, true);
+	call Check with ("a very wide view's bars stay bars", L:VisualLayout(900, 100).pitch, 24);
+	call Check with ("too narrow for bars", L:VisualLayout(50, 100), nil);
+	call Check with ("too low for bars", L:VisualLayout(296, 20), nil);
+	call Check with ("a block's start, QOA", L:VisualAt(L:FormatAt(0), nil, 0, 4080), 0);
+	call Check with ("a tick in, QOA", L:VisualAt(L:FormatAt(0), nil, 1, 4080), 720);
+	call Check with ("a tick in, in Einstein", L:VisualAt(L:FormatAt(0), true, 1, 4080), 734);
+	if adpcm then call Check with ("a tick in, ADPCM: a packet's start", L:VisualAt(L.formats[1], nil, 1, 4096), 170);
+	if adpcm then call Check with ("a block's end, ADPCM", L:VisualAt(L.formats[1], nil, 30, 4096), 56 * 34);
+	call Check with ("a block's end, QOA", L:VisualAt(L:FormatAt(0), nil, 500, 4080), 3568 * 2);
+	call Check with ("before a block's start", L:VisualAt(L:FormatAt(0), nil, -3, 4080), 0);
+	call Check with ("a block too short to look at", L:VisualAt(L:FormatAt(0), nil, 0, 500), nil);
+	if adpcm then call Check with ("just long enough", L:VisualAt(L.formats[1], nil, 9, 512), 0);
+	call Check with ("pictures with the pool full", L:VisualDraws(5, nil, 5), true);
+	call Check with ("and nearly", L:VisualDraws(3, nil, 5), true);
+	call Check with ("none when the sound is short", L:VisualDraws(2, nil, 5), nil);
+	call Check with ("unless it is ending", L:VisualDraws(1, true, 5), true);
+	call Check with ("ten pictures a second", L:VisualDelay(0), 100);
+	call Check with ("still, when a picture is quick", L:VisualDelay(1), 100);
+	call Check with ("fewer when one is slow", L:VisualDelay(6), 400);
+	call Check with ("but some", L:VisualDelay(600), 1000);
 
 	// Errors
 	call Check with ("an error we know", StrPos(L:ErrorText(-16009), "closed", 0) <> nil, true);

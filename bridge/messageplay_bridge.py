@@ -30,7 +30,7 @@ from array import array
 
 SOURCE_RATE = 44100
 HEADER_BYTES = 8
-AUDIO, TEXT, FLUSH, IDLE = 1, 2, 3, 4
+AUDIO, TEXT, FLUSH, IDLE, CLOCK = 1, 2, 3, 4, 5
 START_NOW = 1
 
 # A Newton names the rate it expects to play at. These two are the Mac's old rates, which
@@ -43,10 +43,19 @@ STALL_SECONDS = 0.3         # no sound from the source for this long: play out w
 IDLE_SECONDS = 3.0          # how often a Newton hears from us when nothing plays
 TARGET_SECONDS = 0.35       # sound we aim to hold for a Newton, so that its own store stays full
 MOST_SECONDS = 1.5          # more than this held and the Newton is not keeping up: drop some
-MOST_BEND = 0.03            # how far the rate may be bent to keep the two clocks together
-BEND_NOW = 0.03             # bend per second held too much or too little, at once
-BEND_LATER = 0.001          # and per second that it stays so
-SETTLE_SECONDS = 2.0        # at the start of a stream, before any bending
+# Keeping time (see Timing). Pitch is left alone: the rate follows the Newton's clock as
+# measured, and beyond that moves by no more than a fiftieth of a semitone.
+MOST_BEND = 0.03            # how far a Newton's clock may be from what it said
+MOST_TRIM = 0.001           # how far the rate may be moved to bring the sound back on time
+TRIM = 0.005                # of that, per second the sound is early or late
+LATE_SECONDS = 0.25         # later than this and sound is left out instead
+START_LATE = 0.5            # how late a stream may start and be left so, with nothing left out
+CLOCK_SECONDS = 20.0        # how long a Newton is watched before its clock is believed
+CLOCK_POINTS = 1024         # and how many of its blocks are remembered: three minutes
+CLOCK_NOISE = 0.03          # seconds its word may scatter by and still be believed
+CLOCK_SLEW = 0.0001         # how fast the rate moves to a newly measured clock, a second
+CLOCK_TOLD = 30.0           # how often, at most, a Newton is told what its clock was found to be
+OPENING_SECONDS = 0.25      # how long a stream's first blocks wait to see if the rest are behind
 SOURCE_LEAD = 1.1           # how long before it is due shairport-sync is asked to hand sound over
 SEND_TIMEOUT = 30.0
 
@@ -128,6 +137,120 @@ class Resampler:
             at -= drop
         self.at = at
         return out
+
+
+class Timing:
+    """Keeps one Newton's sound on time without changing its pitch.
+
+    The Newton says when it has finished each block. How fast those words come is its
+    clock, measured against ours over many blocks (a line through them, by least squares);
+    the resampler follows that, and only that, so the pitch is as steady as the Newton's
+    clock is. How much sound is still unplayed when a word comes is how late the sound
+    now arriving will be heard. A word can come late but never early, so the least of the
+    last four is what counts. A little early or late is put right by a change of rate too
+    small to hear (MOST_TRIM); a lot late, as after the Newton ran out of sound and stood
+    silent, by leaving that much sound out: ack() says how many blocks.
+
+    A stream that starts a little late (the Newton took its time to load the first
+    blocks) is held to where it started: leaving sound out of a song's first second
+    is worse than the whole of it coming that much later.
+    """
+
+    def __init__(self, block_seconds, target, ratio=1.0):
+        self.block_seconds = block_seconds
+        self.on_time = target       # seconds unplayed when all is on time
+        self.target = target        # and what this stream is held to
+        self.settled = True         # whether the stream's start has been looked at
+        self.ratio = ratio          # the Newton's clock against what it said, as now followed
+        self.measured = None        # and as last measured
+        self.trim = 0.0
+        self.restart()
+
+    def restart(self):
+        """The sound stopped, or will: what was seen says nothing of what comes."""
+        self.points = collections.deque(maxlen=CLOCK_POINTS)
+        self.errors = collections.deque(maxlen=4)
+
+    def begin(self):
+        """A stream starts."""
+        self.restart()
+        self.target = self.on_time
+        self.settled = False
+
+    def late(self):
+        """Seconds the sound is later than the stream is held to (earlier, under nought),
+        or None if it is too soon to say."""
+        return min(self.errors) if len(self.errors) >= 4 else None
+
+    def ack(self, when, blocks, content):
+        """The Newton had finished `blocks` blocks in all at `when`, with `content` seconds
+        of sound not yet played. Returns how many blocks to leave out."""
+        if self.points and when - self.points[-1][0] > 2 * self.block_seconds:
+            self.restart()          # it stood silent: not one run of sound
+        self.points.append((when, blocks))
+        self.errors.append(content - self.target)
+        self.measure()
+        late = self.late()
+        if late is not None and not self.settled:
+            self.settled = True
+            start = max(0.0, min(START_LATE, late))
+            self.target += start
+            self.errors = collections.deque((error - start for error in self.errors), maxlen=4)
+            late -= start
+        if late is None or late <= LATE_SECONDS:
+            return 0
+        self.errors.clear()
+        return max(1, int(late / self.block_seconds + 0.5))
+
+    def measure(self):
+        points = self.points
+        when0, blocks0 = points[0]
+        if points[-1][0] - when0 < CLOCK_SECONDS:
+            return
+        n = len(points)
+        mean_t = sum(when - when0 for when, blocks in points) / n
+        mean_b = sum(blocks - blocks0 for when, blocks in points) / n
+        tt = tb = 0.0
+        for when, blocks in points:
+            t = when - when0 - mean_t
+            tt += t * t
+            tb += t * (blocks - blocks0 - mean_b)
+        slope = tb / tt             # blocks a second
+        if slope <= 0:
+            return
+        off = sum((blocks - blocks0 - mean_b - slope * (when - when0 - mean_t)) ** 2 for when, blocks in points)
+        ratio = slope * self.block_seconds
+        if math.sqrt(off / n) / slope <= CLOCK_NOISE and abs(ratio - 1.0) <= MOST_BEND:
+            self.measured = ratio
+
+    def bend(self, seconds):
+        """What to bend the resampler by, `seconds` after it was last asked."""
+        if self.measured is not None:
+            apart = self.measured - self.ratio
+            most = max(CLOCK_SLEW, abs(apart) * 0.1) * min(1.0, max(0.0, seconds))
+            self.ratio += max(-most, min(most, apart))
+        late = self.late()
+        self.trim = 0.0 if late is None else max(-MOST_TRIM, min(MOST_TRIM, TRIM * late))
+        # A fast Newton wants more samples of the same sound: a smaller step.
+        return (1.0 + self.trim) / self.ratio - 1.0
+
+    def found(self, rate, told):
+        """The Newton said its clock was `rate` samples a second and was last told
+        `told`. What to tell it now, or None: a whole number, once the measured clock is
+        being followed, that is a sample a second or more from what it was told."""
+        if self.measured is None or abs(self.ratio - self.measured) > 0.00002:
+            return None
+        exact = rate * self.ratio
+        if abs(exact - told) < 1.0 or int(exact + 0.5) not in RATES:
+            return None
+        return int(exact + 0.5)
+
+
+def started(data, header_last):
+    """A block of sound with START_NOW added to its flags."""
+    data = bytearray(data)
+    data[(len(data) - HEADER_BYTES if header_last else 0) + 4] |= START_NOW
+    return bytes(data)
 
 
 def mulaw_byte(v):
@@ -337,20 +460,27 @@ class Client(threading.Thread):
         self.gone = False
         self.sent_blocks = 0         # blocks of sound sent
         self.acked = 0               # and of those, how many the Newton has finished with
+        self.acked_at = 0.0          # when it last said so
+        self.received = 0            # source samples taken, less those dropped
+        self.acked_received = 0      # and what that stood at then
         self.closed = False
         self.dropped = 0
+        self.version = 1             # of the protocol, from its hello
 
     # Called from the source's thread.
     def sound(self, samples):
         with self.cond:
             self.waiting.append(samples)
             self.waiting_samples += len(samples)
+            self.received += len(samples)
             self.last_sound = time.monotonic()
             most = int(MOST_SECONDS * SOURCE_RATE)
             if self.waiting_samples > most:
                 keep = int(TARGET_SECONDS * SOURCE_RATE)
                 while self.waiting_samples > keep and len(self.waiting) > 1:
-                    self.waiting_samples -= len(self.waiting.popleft())
+                    gone = len(self.waiting.popleft())
+                    self.waiting_samples -= gone
+                    self.received -= gone
                     self.dropped += 1
                 log(self.peer, "is not keeping up: dropped some sound")
             self.cond.notify()
@@ -376,8 +506,9 @@ class Client(threading.Thread):
                 raise ValueError("no hello")
             line += byte
         words = line.decode("ascii", "replace").split()
-        if len(words) != 7 or words[0] != "MPLAY" or words[1] != "1":
+        if len(words) != 7 or words[0] != "MPLAY" or words[1] not in ("1", "2"):
             raise ValueError("not a MessagePlay hello: %r" % line)
+        self.version = int(words[1])
         bits = words[3] if words[3] in ("mu", "ima", "qoa") else int(words[3])
         rate, size, blocks, acks = (int(word) for word in words[2:3] + words[4:])
         if (rate not in RATES or bits not in SILENCE or size not in BLOCK_BYTES or size % 2
@@ -422,6 +553,8 @@ class Client(threading.Thread):
                     break
                 with self.cond:
                     self.acked += len(data)
+                    self.acked_at = time.monotonic()
+                    self.acked_received = self.received
                     self.cond.notify()
         except OSError:
             pass
@@ -452,6 +585,7 @@ class Client(threading.Thread):
         # sound over that much before it is due (see SHAIRPORT_CONF), so the stream's own
         # opening does it, and the Newton plays each sound when the sender meant it to be
         # heard. A source that runs to the clock gets silence in front instead.
+        fill = blocks - 1
         wanted = (blocks - 2) * block_seconds + TARGET_SECONDS
         if bits == "qoa":
             # Whole blocks: state of nothing, and slices of the smallest step.
@@ -459,17 +593,23 @@ class Client(threading.Thread):
         else:
             lead_in = SILENCE[bits] * int(max(0.0, wanted - self.bridge.lead) * bytes_a_second / len(SILENCE[bits]))
         resampler = Resampler(rate)
+        # What this Newton's clock was found to be the last time it was here.
+        known = (self.peer.rpartition(":")[0], rate)
+        timing = Timing(block_seconds, wanted, self.bridge.clocks.get(known, 1.0))
         dither = random.Random(1)
         gain = self.bridge.gain
         ready = collections.deque() # whole blocks of sound waiting for the Newton to have room
         pending = bytearray()       # encoded sound not yet a whole block
         playing = False             # sound sent that has not been ended by START_NOW
+        opening = False             # a stream's first blocks are made and none yet sent
         text_sent = None
         noted = time.monotonic()
-        level = TARGET_SECONDS      # sound held here beyond what fills the Newton, smoothed
-        lasting = 0.0               # the bend that has proved needed
-        steered = None
         began = 0.0                 # when the stream now playing started
+        bent = 0.0                  # when the resampler was last told its rate
+        seen = 0                    # the Newton's words dealt with
+        told = rate                 # what the Newton takes its clock to be
+        told_at = 0.0               # and when it was last told otherwise
+        skipped = 0                 # blocks left out to be on time
         send = self.sock.sendall
         send(block(IDLE, size, newton_text(self.bridge.name), 0, last))
         last_sent = time.monotonic()
@@ -478,11 +618,14 @@ class Client(threading.Thread):
                 while True:
                     if self.closed:
                         raise OSError("it closed the connection")
+                    now = time.monotonic()
                     out = self.sent_blocks - self.acked
                     free = len(ready) if most_out is None else max(0, most_out - out)
-                    if self.waiting or self.flush_asked or self.text != text_sent or (ready and free):
+                    # A stream's first blocks wait a moment for the rest of its opening.
+                    waits = opening and len(ready) < fill and now - began < OPENING_SECONDS
+                    if (self.waiting or self.flush_asked or self.text != text_sent or self.acked != seen
+                            or (ready and free and not waits)):
                         break
-                    now = time.monotonic()
                     if playing and not ready and now - self.last_sound >= STALL_SECONDS:
                         break
                     if now - last_sent >= IDLE_SECONDS:
@@ -494,6 +637,8 @@ class Client(threading.Thread):
                 self.waiting.clear()
                 held = self.waiting_samples
                 self.waiting_samples = 0
+                acked, acked_at = self.acked, self.acked_at
+                since = max(0, self.received - self.acked_received)     # sound that has come since
                 stalled = (playing and not chunks and not ready
                            and time.monotonic() - self.last_sound >= STALL_SECONDS)
 
@@ -502,9 +647,8 @@ class Client(threading.Thread):
                 ready.clear()
                 pending.clear()
                 resampler.reset()
-                playing = False
-                steered = None
-                level = TARGET_SECONDS
+                timing.restart()
+                playing = opening = False
                 send(block(FLUSH, size, b"", 0, last))
                 last_sent = time.monotonic()
                 continue
@@ -512,38 +656,60 @@ class Client(threading.Thread):
                 text_sent = text
                 send(block(TEXT, size, newton_text(text[0]) + newton_text(text[1]), 0, last))
                 last_sent = time.monotonic()
+            if acked != seen:
+                # The Newton has finished a block: how its clock runs, and whether the
+                # sound is on time. Every second of sound not yet played, here or there,
+                # is a second between our being given a sound and its being heard.
+                seen = acked
+                skip = 0
+                if not playing:
+                    timing.restart()
+                elif out == 0:
+                    # It has played all it was sent and stands silent until it is full
+                    # again. Sound beyond what fills it and what we mean to hold would
+                    # only be late: this is the moment to leave it out.
+                    timing.restart()
+                    skip = int(len(ready) - fill - TARGET_SECONDS / block_seconds)
+                else:
+                    content = ((held - since) / SOURCE_RATE + len(pending) / bytes_a_second
+                               + (len(ready) + out) * block_seconds)
+                    if ima:
+                        content += len(ima.held) / rate
+                    skip = timing.ack(acked_at, acked, content)
+                    self.bridge.clocks[known] = timing.ratio
+                    # The Newton keeps what its clock was found to be, to say in its
+                    # next hello and to show in its Settings.
+                    found = timing.found(rate, told) if self.version >= 2 else None
+                    if found and acked_at - told_at >= CLOCK_TOLD:
+                        told, told_at = found, acked_at
+                        send(block(CLOCK, size, b"%d\0" % found, 0, last))
+                        log(self.peer, "its clock is %d Hz: told it so" % found)
+                skip = min(skip, len(ready))
+                if skip > 0:
+                    for _ in range(skip):
+                        ready.popleft()
+                    skipped += skip
+                    log(self.peer, "fell behind: left out %.2f s of sound to be on time" % (skip * block_seconds))
             if self.bridge.verbose and time.monotonic() - noted >= 5.0 and (chunks or playing):
                 noted = time.monotonic()
-                log(self.peer, "blocks %d, %d with the Newton, %.2f s to spare, rate bent %+.2f%% (%+.2f%% lasting), dropped %d times"
-                    % (self.sent_blocks, out, level, (resampler.step / resampler.base - 1) * 100,
-                       lasting * 100, self.dropped))
+                late = timing.late()
+                log(self.peer, "blocks %d, %d with the Newton, %s (started %+.2f s), its clock %+.3f%% (measured %s), trim %+.3f%%, left out %d blocks, dropped %d times"
+                    % (self.sent_blocks, out, "not yet timed" if late is None else "%+.2f s late" % late,
+                       timing.target - timing.on_time,
+                       (timing.ratio - 1) * 100,
+                       "not yet" if timing.measured is None else "%+.3f%%" % ((timing.measured - 1) * 100),
+                       timing.trim * 100, skipped, self.dropped))
             if chunks:
-                # How much sound is held here, less what the Newton has room for: under
-                # nought and its store is running down. Aim to hold a little, by making
-                # less or more of the same sound: first by what is held now, and for good
-                # by how long it has been so. That keeps a Newton whose clock is not the
-                # sender's supplied for as long as the music lasts.
                 now = time.monotonic()
-                here = held / SOURCE_RATE + len(pending) / bytes_a_second + len(ready) * block_seconds
-                if ima:
-                    here += len(ima.held) / rate
-                lacking = 0 if most_out is None else max(0, most_out - out) * block_seconds
-                level += (here - lacking - level) * 0.2
-                error = level - TARGET_SECONDS
                 if not playing:
                     pending += lead_in
-                    began = now
-                if now - began < SETTLE_SECONDS:
-                    # The opening comes in a rush and says nothing of the Newton's clock.
-                    level = TARGET_SECONDS
-                    steered = None
-                    resampler.bend(lasting)
-                else:
-                    if steered:
-                        lasting += BEND_LATER * error * min(1.0, now - steered)
-                        lasting = max(-MOST_BEND, min(MOST_BEND, lasting))
-                    steered = now
-                    resampler.bend(max(-MOST_BEND, min(MOST_BEND, BEND_NOW * error + lasting)))
+                    began = bent = now
+                    opening = True
+                    timing.begin()
+                # The same sound at the speed of the Newton's clock, and a touch more or
+                # less of it while the sound is early or late.
+                resampler.bend(timing.bend(now - bent))
+                bent = now
                 for chunk in chunks:
                     made = resampler.feed(chunk)
                     pending += ima.feed(made, gain) if ima else encode(made, bits, gain, dither)
@@ -555,6 +721,7 @@ class Client(threading.Thread):
                     while len(ready) * block_seconds > TARGET_SECONDS:
                         ready.popleft()
                     self.dropped += 1
+                    timing.restart()
                     log(self.peer, "is not keeping up: dropped some sound")
             elif stalled:
                 # The source has stopped: what is left goes with word to play it all out.
@@ -566,15 +733,26 @@ class Client(threading.Thread):
                     self.sent_blocks += 1
                 pending.clear()
                 resampler.reset()
-                playing = False
-                steered = None
-                level = TARGET_SECONDS
+                timing.restart()
+                playing = opening = False
                 last_sent = time.monotonic()
             elif not ready and time.monotonic() - last_sent >= IDLE_SECONDS:
                 send(block(IDLE, size, newton_text(self.bridge.name), 0, last))
                 last_sent = time.monotonic()
+            if opening:
+                if len(ready) >= fill:
+                    # The opening is all here, as it is from AirPlay and with silence in
+                    # front: the Newton need not wait to be full before it starts, which
+                    # would make everything late by as long as its blocks take to load.
+                    # Not with ADPCM: the ROM's codec, started on one block, turns away
+                    # those queued just after (they end with result -30000).
+                    if bits != "ima":
+                        ready[0] = started(ready[0], last)
+                    opening = False
+                elif time.monotonic() - began >= OPENING_SECONDS:
+                    opening = False     # it comes as it is played: the Newton fills first
             # As many blocks as the Newton has room for.
-            while ready:
+            while ready and not opening:
                 with self.cond:
                     if most_out is not None and self.sent_blocks - self.acked >= most_out:
                         break
@@ -586,6 +764,7 @@ class Client(threading.Thread):
 class Bridge:
     def __init__(self, name, gain, verbose=False):
         self.lead = 0.0     # seconds before it is due that the source hands sound over
+        self.clocks = {}    # each Newton's clock against what it said, as last measured
         self.name = name
         self.gain = gain
         self.verbose = verbose

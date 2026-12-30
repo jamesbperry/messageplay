@@ -5,34 +5,75 @@
 MPLogic := {
 	// What the app can ask the bridge for. A block is one read from the network and one
 	// sound frame: its first 8 bytes are the header, the rest samples. Each block is
-	// about 185 ms of sound. real is what the sound frame says; rate is how many samples
+	// about 190 ms of sound. real is what the sound frame says; rate is how many samples
 	// a second the bridge should expect to be played, which it then corrects by what it
-	// sees. Einstein plays faster than it tells Newton OS (22050 Hz for 21600), so there
-	// the samples go 1.8% sooner.
+	// measures. Einstein plays faster than it tells Newton OS (22050 Hz for 21600), so
+	// there the samples go 2.1% sooner: einstein is rate times 22050 / 21600, which is
+	// what the bridge measures of it.
 	//
 	// The Newton's sound hardware runs at 21600 Hz, and Newton OS converts every other
 	// rate to that as it plays. Mu-law is 8 bits a sample that say what 14 would, with
 	// the steps small where the sound is quiet: half the bytes of 16-bit, and none of
 	// plain 8-bit's hiss.
+	//
+	// label is what Settings lists, name what the log and the line of numbers say.
+	//
+	// off: true keeps a format out of Settings, and a saved choice of it becomes the
+	// first. The two ADPCM formats are off for now: all that plays them is still here,
+	// but the ROM's codec cannot start a stream at once as QOA does (PROTOCOL.md), and
+	// they are not tested. Take off away to have them back.
 	formats: [
-		{label: "Best: 21.6 kHz, ADPCM", rate: 21600, einstein: 21997, real: 21600.0, bits: 4, ima: true, bytes: 2184},
-		{label: "Lighter: 16 kHz, ADPCM", rate: 16000, einstein: 16294, real: 16000.0, bits: 4, ima: true, bytes: 1606},
-		{label: "21.6 kHz, QOA", rate: 21600, einstein: 21997, real: 21600.0, bits: 3, qoa: true, bytes: 1656},
+		{label: "21.6 kHz, QOA (Recommended)", name: "21.6 kHz QOA", rate: 21600, einstein: 22050, real: 21600.0, bits: 3, qoa: true, bytes: 1656},
+		{label: "21.6 kHz, ADPCM", name: "21.6 kHz ADPCM", rate: 21600, einstein: 22050, real: 21600.0, bits: 4, ima: true, bytes: 2184, off: true},
+		{label: "16 kHz, ADPCM", name: "16 kHz ADPCM", rate: 16000, einstein: 16333, real: 16000.0, bits: 4, ima: true, bytes: 1606, off: true},
 	],
 
 
-	// A saved choice of format as one there is: an older version had more of them.
+	// A saved choice of format as one there is and is offered: an older version had more.
 	FormatIndex: func(index)
-		if IsInteger(index) and index >= 0 and index < Length(formats) then index else 0,
+		if IsInteger(index) and index >= 0 and index < Length(formats) and not formats[index].off then index else 0,
 
 	FormatAt: func(index)
-		if index and index >= 0 and index < Length(formats) then formats[index] else formats[0],
+		formats[self:FormatIndex(index)],
+
+	// The formats Settings lists, as their places in formats.
+	Offered: func()
+	begin
+		local out := [];
+		for i := 0 to Length(formats) - 1 do
+			if not formats[i].off then AddArraySlot(out, i);
+		out;
+	end,
+
+	// How fast the speaker takes a format's samples, as far as the app knows by itself.
+	StartRate: func(format, inEinstein)
+		if inEinstein then format.einstein else format.rate,
+
+	// And as far as the bridge has found: it measures the speaker's clock while sound
+	// plays and says what it comes to (a CLOCK block), which the app keeps. measured is
+	// that, or nil; believed only within 3% of what the app would have said.
+	HelloRate: func(format, inEinstein, measured)
+	begin
+		local start := self:StartRate(format, inEinstein);
+		if IsInteger(measured) and measured * 100 >= start * 97 and measured * 100 <= start * 103 then measured
+		else start;
+	end,
+
+	// What Settings says of it.
+	ClockText: func(format, inEinstein, measured)
+	begin
+		local start := self:StartRate(format, inEinstein);
+		local rate := self:HelloRate(format, inEinstein, measured);
+		if rate = start then "Speaker clock: " & start & " Hz"
+		else "Speaker clock: " & rate & " Hz, not " & start;
+	end,
 
 	// The line that opens the conversation with the bridge: the samples a second it should
-	// expect to be played, their size in bits (or mu for mu-law), a block's size, how many blocks the app holds, and
-	// whether the app will say when it has finished with each (1) or not (0).
-	Hello: func(format, inEinstein, blocks, acks)
-		"MPLAY 1 " & (if inEinstein then format.einstein else format.rate) & " "
+	// expect to be played (HelloRate), their size in bits (or mu for mu-law), a block's
+	// size, how many blocks the app holds, and whether the app will say when it has
+	// finished with each (1) or not (0).
+	Hello: func(format, rate, blocks, acks)
+		"MPLAY 2 " & rate & " "
 			& (if format.mulaw then "mu" else if format.ima then "ima" else if format.qoa then "qoa" else format.bits) & " " & format.bytes
 			& " " & blocks & " " & (if acks then 1 else 0) & "\n",
 
@@ -144,14 +185,115 @@ MPLogic := {
 		if b0 <> 77 then return nil;
 		local count := b2 * 256 + b3;
 		if count > blockBytes - 8 then return nil;
-		if b1 < 1 or b1 > 4 then return nil;
+		if b1 < 1 or b1 > 5 then return nil;
 		{type: b1, count: count, startNow: Band(b4, 1) <> 0};
 	end,
 
+	// ---- The volume slider in the bar along the bottom sets the Newton's own volume,
+	// the one its Sound preferences show. Newton OS 2.1 counts it in decibels, 0 the
+	// loudest; the slider has volumeSteps places of 3 dB, and its lowest is silence.
+	volumeSteps: 10,
+
+	// Decibels for a place on the slider.
+	VolumeDb: func(step)
+		if step <= 0 then -100
+		else if step >= volumeSteps then 0
+		else (step - volumeSteps) * 3,
+
+	// The place nearest a volume of db decibels, a whole number.
+	VolumeStep: func(db)
+	begin
+		if db >= 0 then return volumeSteps;
+		local step := volumeSteps - (3 - db * 2) div 6;
+		if step < 0 then 0 else step;
+	end,
+
+	// Newton OS 2.0 has five volumes, 0 to 4.
+	VolumeLevel: func(step)
+		if step <= 0 then 0 else if step >= volumeSteps then 4 else (step * 8 + volumeSteps) div (volumeSteps * 2),
+	LevelStep: func(level)
+		if level <= 0 then 0 else if level >= 4 then volumeSteps else (level * volumeSteps * 2 + 4) div 8,
+
 	// Whether to start the sound channel: enough is queued to ride out a late block,
-	// or the bridge said that nothing more is coming for now.
+	// or the bridge said not to wait. It says so with a stream's first block when the
+	// blocks that fill the app are right behind it, and with its last.
 	ShouldStart: func(queued, startNow, startBlocks)
 		if queued > 0 and (startNow or queued >= startBlocks) then true else nil,
+
+	// ---- The spectrum on the screen. The package's machine code (nativeSpectrum, from
+	// native/spectrum.c) makes each picture; these are the tables it has no room for.
+
+	// 16384 sin(2 pi k / 512), k from 0 to 128: a quarter turn, which is enough.
+	sines: [
+		0, 201, 402, 603, 804, 1005, 1205, 1406, 1606, 1806, 2006, 2205, 2404, 2603, 2801, 2999,
+		3196, 3393, 3590, 3786, 3981, 4176, 4370, 4563, 4756, 4948, 5139, 5330, 5520, 5708, 5897, 6084,
+		6270, 6455, 6639, 6823, 7005, 7186, 7366, 7545, 7723, 7900, 8076, 8250, 8423, 8595, 8765, 8935,
+		9102, 9269, 9434, 9598, 9760, 9921, 10080, 10238, 10394, 10549, 10702, 10853, 11003, 11151, 11297, 11442,
+		11585, 11727, 11866, 12004, 12140, 12274, 12406, 12537, 12665, 12792, 12916, 13039, 13160, 13279, 13395, 13510,
+		13623, 13733, 13842, 13949, 14053, 14155, 14256, 14354, 14449, 14543, 14635, 14724, 14811, 14896, 14978, 15059,
+		15137, 15213, 15286, 15357, 15426, 15493, 15557, 15619, 15679, 15736, 15791, 15843, 15893, 15941, 15986, 16029,
+		16069, 16107, 16143, 16176, 16207, 16235, 16261, 16284, 16305, 16324, 16340, 16353, 16364, 16373, 16379, 16383,
+		16384,
+	],
+
+	// The step sizes of IMA ADPCM. The ROM's codec plays that and keeps the samples to
+	// itself, so for the picture the machine code decodes what it looks at once more.
+	imaSteps: [
+		7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+		34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+		157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+		724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+		3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+		15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+	],
+
+	// The bands: band n is the transform's bins from bandEdges[n] up to, not including,
+	// bandEdges[n + 1]. A bin is 42 Hz wide at 21.6 kHz. One bin each at the bottom, then
+	// wider by a third each time, as pitch is heard: 40 Hz to nearly 10 kHz.
+	bandEdges: [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 20, 26, 34, 45, 59, 78, 102, 135, 177, 232],
+
+	// How the bars fill a view of width by height points: left is the first bar's left
+	// edge, pitch from one bar to the next, bar a bar's width; a full bar is rows
+	// segments, rowPitch from one to the next, each seg high. nil if they do not fit.
+	VisualLayout: func(width, height)
+	begin
+		local bands := Length(bandEdges) - 1;
+		local pitch := width div bands;
+		if pitch > 24 then pitch := 24;
+		local rows := height div 6;
+		if pitch < 3 or rows < 4 then return nil;
+		local bar := pitch - (if pitch >= 6 then 2 else 1);
+		{left: (width - bands * pitch + pitch - bar) div 2, pitch: pitch, bar: bar,
+			rows: rows, rowPitch: 6, seg: 4};
+	end,
+
+	// Where in a block's sound the picture is taken from, in bytes: 512 samples starting
+	// at what is playing ticks after the block began, or the block's last 512. nil if the
+	// block has fewer. ADPCM is looked at from the start of a packet.
+	VisualAt: func(format, inEinstein, ticks, samples)
+	begin
+		if samples < 512 then return nil;
+		if ticks < 0 then ticks := 0;
+		if ticks > 60 then ticks := 60;
+		local at := (ticks * (if inEinstein then format.einstein else format.rate)) div 60;
+		if at > samples - 512 then at := samples - 512;
+		if format.ima then (at div 64) * 34 else at * 2;
+	end,
+
+	// The sound comes first. A picture is made only while the app holds nearly all the
+	// sound it means to (queued blocks of the startBlocks it starts with), or the sound
+	// is ending anyway: with less, the Newton is behind and has better things to do.
+	VisualDraws: func(queued, ending, startBlocks)
+		if ending or queued >= startBlocks - 2 then true else nil,
+
+	// How long to wait before the next picture, in ms, when the last took ticks to make:
+	// a tenth of a second (Newton OS asks for no less), or enough that pictures take no
+	// more than a quarter of the Newton's time.
+	VisualDelay: func(ticks)
+	begin
+		local ms := (ticks * 200) div 3;
+		if ms < 100 then 100 else if ms > 1000 then 1000 else ms;
+	end,
 
 	// The codes are those Proxipia met on a MessagePad and in Einstein.
 	ErrorText: func(code)

@@ -11,8 +11,9 @@ constant kPrefsSymbol := '|MessagePlay:TRH|;
 constant kPowerSymbol := '|MessagePlay:TRH|;
 constant kDefaultPort := 5460;
 constant kPoolBlocks := 6;          // blocks of sound held: a little over a second
-constant kStartBlocks := 5;         // queued before the channel is started: nearly all,
-                                    // so that the bridge can tell how fast they are played
+constant kStartBlocks := 5;         // queued before the channel is started, unless the
+                                    // bridge says not to wait: after running out of
+                                    // sound, enough to ride out a late block
 constant kHeaderBytes := 8;
 // The app tells the bridge of each block it has finished with, and the bridge then sends
 // no more than the app can hold. With nil the app sends nothing after its hello and the
@@ -21,6 +22,8 @@ constant kHeaderBytes := 8;
 constant kAcks := true;
 constant kIdleTimeout := 20000;     // the bridge says something every few seconds
 constant kRetryDelay := 5000;
+constant kVisualStateBytes := 4612; // what the spectrum's machine code keeps between pictures
+constant kVisualWait := 300;        // before looking again, when a picture was not made
 
 // ---- The log slip
 
@@ -58,12 +61,13 @@ settingsSlip := {
 	begin
 		local b := GetAppParams();
 		local left := b.appAreaLeft + (b.appAreaWidth - 264) div 2;
-		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 198};
+		self.viewBounds := {left: left, top: b.appAreaTop + 60, right: left + 264, bottom: b.appAreaTop + 234};
 		self.fFormat := fApp.fPrefs.format;
 	end,
 	viewQuitScript: func()
 	begin
 		fApp:SetLogging(setLog.viewValue);
+		fApp:SetStats(setStats.viewValue);
 		fApp:SavePrefs(setHost.entryLine.text, setPort.entryLine.text, fFormat);
 		nil;
 	end,
@@ -88,12 +92,13 @@ setFormat := {
 	_proto: protoLabelPicker,
 	text: "Sound",
 	viewBounds: {left: 8, top: 62, right: 256, bottom: 78},
-	labelCommands: foreach f in MPLogic.formats collect f.label,
+	// Only the formats that are offered (logic.ns: Offered); index is a place in this list.
+	labelCommands: foreach i in MPLogic:Offered() collect MPLogic.formats[i].label,
 	checkCurrentItem: true,
-	textSetup: func() labelCommands[fApp.logic:FormatIndex(fApp.fPrefs.format)],
+	textSetup: func() fApp.logic:FormatAt(fApp.fPrefs.format).label,
 	labelActionScript: func(index)
 	begin
-		fFormat := index;
+		fFormat := fApp.logic:Offered()[index];
 		nil;
 	end,
 };
@@ -106,12 +111,34 @@ setLog := {
 };
 AddStepForm(settingsSlip, setLog);
 StepDeclare(settingsSlip, setLog, 'setLog);
+setStats := {
+	_proto: protoCheckbox,
+	text: "Show diagnostics while playing",
+	viewBounds: {left: 8, top: 104, right: 256, bottom: 120},
+	viewSetupFormScript: func() self.viewValue := if fApp.fPrefs.stats then true else nil,
+};
+AddStepForm(settingsSlip, setStats);
+StepDeclare(settingsSlip, setStats, 'setStats);
 setNote := {
 	_proto: protoStaticText,
 	text: "The address of the computer running the bridge.",
 	viewFont: simpleFont9,
-	viewBounds: {left: 8, top: 104, right: 256, bottom: 116},
+	viewBounds: {left: 8, top: 140, right: 256, bottom: 152},
 };
+// How fast the speaker takes samples, to look at and not to change: what the bridge
+// measured when it last played, in bold when that is not what the app set out with.
+setClock := {
+	_proto: protoStaticText,
+	text: "",
+	viewFont: simpleFont9,
+	viewBounds: {left: 8, top: 124, right: 256, bottom: 136},
+	viewSetupFormScript: func()
+	begin
+		self.text := fApp:ClockText();
+		self.viewFont := if fApp:ClockMoved() then ROM_fontSystem9Bold else simpleFont9;
+	end,
+};
+AddStepForm(settingsSlip, setClock);
 AddStepForm(settingsSlip, setNote);
 
 // ---- The app
@@ -152,6 +179,10 @@ newt.theForm := {
 	fGaps: 0,           // times the sound ran out while more was expected
 	fSlip: nil,
 	fLog: nil,
+	fVisual: nil,       // the spectrum: {shape, drawArgs, setup, state}, while its view can show one
+	fPlayAt: 0,         // the tick at which the block now playing began
+	fVolume: nil,       // where the volume slider stands, 0 to logic.volumeSteps
+	fVolumeDue: nil,    // true when the system has yet to be told of it
 
 	ViewSetupFormScript: func()
 	begin
@@ -160,8 +191,26 @@ newt.theForm := {
 			right: b.appAreaLeft + b.appAreaWidth, bottom: b.appAreaTop + b.appAreaHeight};
 		// SyncView sends this again when the screen turns.
 		if fOpen then return nil;
-		self.fPrefs := GetAppPrefs(kPrefsSymbol, {host: "", port: kDefaultPort, format: 0, log: nil});
-		if not HasSlot(fPrefs, 'log) then fPrefs.log := nil;
+		// Nothing put in the preferences may be part of the package, neither a value nor a
+		// slot's name: the Newton holds the entry after a newer copy replaces the app, and
+		// touching what was the old package's gives -48221. So copies (DeepClone, Array,
+		// Clone) and EnsureInternal for the name of a slot that is added.
+		self.fPrefs := GetAppPrefs(kPrefsSymbol, DeepClone({host: "", port: kDefaultPort, format: 0, log: nil}));
+		// An earlier build added a slot under a name of its own. Looking for a slot that
+		// is not there goes past every name, and finds that out; reading the entry again
+		// from its store puts it right.
+		try HasSlot(fPrefs, 'nothing)
+		onexception |evt.ex| do EntryUndoChanges(fPrefs);
+		local added := nil;
+		if not HasSlot(fPrefs, 'log) then begin fPrefs.(EnsureInternal('log)) := nil; added := true; end;
+		if not HasSlot(fPrefs, 'stats) then begin fPrefs.(EnsureInternal('stats)) := nil; added := true; end;
+		// The speaker's clock as the bridge measured it, by format: see GotClock.
+		if HasSlot(fPrefs, 'rates) then begin RemoveSlot(fPrefs, 'rates); added := true; end;   // its old name
+		if not HasSlot(fPrefs, 'clocks) or not IsArray(fPrefs.clocks) then begin
+			fPrefs.(EnsureInternal('clocks)) := Array(0, nil);
+			added := true;
+		end;
+		if added then EntryChangeXmit(fPrefs, nil);
 		// Settings' picker shows the label at this index, so it must be one there is.
 		if not HasSlot(fPrefs, 'format) or fPrefs.format <> logic:FormatIndex(fPrefs.format) then
 			fPrefs.format := logic:FormatIndex(fPrefs.format);
@@ -174,6 +223,8 @@ newt.theForm := {
 		self.fPool := nil;
 		self.fReading := nil;
 		self.fQueued := 0;
+		self.fPlaying := nil;
+		self.fVisual := nil;
 		self.fTitle := "";
 		self.fArtist := "";
 		self.fName := nil;
@@ -206,6 +257,9 @@ newt.theForm := {
 		self:CloseSlip();
 		self:CloseEndpoint();
 		self:CloseSound();
+		self:SettleVolume();
+		// The system's volume may be changed elsewhere before the app is next opened.
+		self.fVolume := nil;
 		if fLinkID and GlobalFnExists('InetReleaseLink) then
 			InetReleaseLink(fLinkID, self, 'LinkReleased);
 		self.fLinkID := nil;
@@ -216,6 +270,8 @@ newt.theForm := {
 	ReorientToScreen: func()
 	begin
 		self:SyncView();
+		// The spectrum's view has a new size, and is not set up again to say so.
+		self:SizeVisual();
 		nil;
 	end,
 
@@ -239,11 +295,12 @@ newt.theForm := {
 			"Tap Menu, then Settings, and write the address of the computer running the MessagePlay bridge."
 		else fDetail,
 
+	// The line of numbers under the spectrum: only when Settings asks for it.
 	StatsText: func()
-		if fState = 'idle or fState = 'connecting then ""
+		if not fPrefs.stats or fState = 'idle or fState = 'connecting then ""
 		else begin
 			// A block must load in less time than it plays for, with room to spare.
-			local text := fFormat.label & ". Blocks " & fBlocks & ", gaps " & fGaps;
+			local text := fFormat.name & ". Blocks " & fBlocks & ", gaps " & fGaps;
 			if fLoads > 0 then begin
 				text := text & ", load " & logic:LoadMs(fLoadTicks, fLoads) & " of "
 					& logic:BlockMs(fFormat) & " ms";
@@ -301,6 +358,17 @@ newt.theForm := {
 		nil;
 	end,
 
+	// Likewise: whether the line of numbers shows while playing.
+	SetStats: func(on)
+	begin
+		on := if on then true else nil;
+		if on = fPrefs.stats then return nil;
+		fPrefs.stats := on;
+		EntryChangeXmit(fPrefs, nil);
+		self:Redraw();
+		nil;
+	end,
+
 	CloseSlip: func()
 	begin
 		local slip := fSlip;
@@ -328,7 +396,7 @@ newt.theForm := {
 	// From the settings slip as it closes, and from bin/newton bridge.
 	SavePrefs: func(host, port, format)
 	begin
-		host := logic:Trim(host);
+		host := Clone(logic:Trim(host));     // never the package's own "": see ViewSetupFormScript
 		port := if IsInteger(port) then port else logic:ParsePort(port);
 		if not port then port := fPrefs.port;
 		if not format then format := fPrefs.format;
@@ -346,6 +414,95 @@ newt.theForm := {
 
 	ConnectButton: func()
 		if fWanted then self:Disconnect() else self:Connect(),
+
+	// ---- The volume: the system's, which every sound is played at. Newton OS 2.1 has
+	// it in decibels; setting the user configuration sets it and keeps it. 2.0 has 0 to 4.
+	//
+	// A sound channel takes the system's volume when it starts, and changing that while
+	// it plays does nothing until it next starts, or silences it. So while sound plays
+	// the slider is heard through each block's own sound frame, whose volume slot
+	// overrides the system's, and the system is told when the sound has stopped.
+
+	// Where the slider stands: for the system's volume as it is, until it is moved.
+	VolumeNow: func()
+	begin
+		if not fVolume then self.fVolume :=
+			if GlobalFnExists('GetSystemVolume) then begin
+				local db := GetSystemVolume();
+				logic:VolumeStep(if IsReal(db) then RIntToL(db) else db);
+			end
+			else logic:LevelStep(GetVolume());
+		fVolume;
+	end,
+
+	// A sound frame's volume slot for where the slider stands: decibels as a real, or
+	// the whole numbers that mean silence (0) and the loudest (4).
+	FrameVolume: func()
+	begin
+		local step := self:VolumeNow();
+		if step <= 0 then 0
+		else if step >= logic.volumeSteps then 4
+		else logic:VolumeDb(step) * 1.0;
+	end,
+
+	SetVolumeTo: func(step)
+	begin
+		self.fVolume := step;
+		self.fVolumeDue := true;
+		// Blocks queued from now on; those already queued play as they were, a second at most.
+		if fPool then begin
+			local volume := self:FrameVolume();
+			foreach rec in fPool do rec.frame.volume := volume;
+		end;
+		self:SettleVolume();
+		nil;
+	end,
+
+	// Tells the system of the slider's volume, once no sound is playing.
+	SettleVolume: func()
+	begin
+		if not fVolumeDue or fPlaying then return nil;
+		self.fVolumeDue := nil;
+		if GlobalFnExists('SetSystemVolume) then SetUserConfig('soundVolumeDb, logic:VolumeDb(fVolume) * 1.0)
+		else begin
+			SetUserConfig('soundVolume, logic:VolumeLevel(fVolume));
+			SetVolume(logic:VolumeLevel(fVolume));
+		end;
+		nil;
+	end,
+
+	// ---- The speaker's clock: what the bridge measured, kept for the next hello
+
+	MeasuredRate: func()
+	begin
+		local at := logic:FormatIndex(fPrefs.format);
+		if at < Length(fPrefs.clocks) then fPrefs.clocks[at] else nil;
+	end,
+
+	ClockText: func()
+		logic:ClockText(logic:FormatAt(fPrefs.format), self:InEinstein(), self:MeasuredRate()),
+
+	ClockMoved: func()
+	begin
+		local format := logic:FormatAt(fPrefs.format);
+		logic:HelloRate(format, self:InEinstein(), self:MeasuredRate()) <> logic:StartRate(format, self:InEinstein());
+	end,
+
+	// From the bridge, while sound plays: samples a second, in digits, then a zero byte.
+	GotClock: func(d)
+	begin
+		local rate := logic:ParsePort(ExtractCString(d, logic:PayloadAt(fFormat)));
+		// One the app would not believe is not kept.
+		if not rate or logic:HelloRate(fFormat, self:InEinstein(), rate) <> rate then return nil;
+		local at := logic:FormatIndex(fPrefs.format);
+		if fFormat <> logic.formats[at] then return nil;
+		while Length(fPrefs.clocks) <= at do AddArraySlot(fPrefs.clocks, nil);
+		if fPrefs.clocks[at] = rate then return nil;
+		fPrefs.clocks[at] := rate;
+		EntryChangeXmit(fPrefs, nil);
+		self:Log("The speaker's clock: " & rate & " Hz");
+		nil;
+	end,
 
 	// ---- The network: grab the link, find the bridge, connect, say hello, read blocks
 
@@ -498,9 +655,9 @@ newt.theForm := {
 		local app := self;
 		local ep := fEndpoint;
 		self.fFormat := logic:FormatAt(fPrefs.format);
-		self:Log("Connected; asking for " & fFormat.label);
+		self:Log("Connected; asking for " & fFormat.name);
 		try
-			ep:Output(logic:Hello(fFormat, self:InEinstein(), kPoolBlocks, kAcks), nil, {
+			ep:Output(logic:Hello(fFormat, logic:HelloRate(fFormat, self:InEinstein(), self:MeasuredRate()), kPoolBlocks, kAcks), nil, {
 				async: true,
 				form: 'string,
 				reqTimeout: 30000,
@@ -604,6 +761,7 @@ newt.theForm := {
 			if h.type = 1 then self:GotSound(rec, h)
 			else if h.type = 2 then self:GotText(d)
 			else if h.type = 3 then self:Flush()
+			else if h.type = 5 then self:GotClock(d)
 			else self:GotIdle(d, h);
 		onexception |evt.ex| do begin
 			self:Log("Block " & h.type & ": " & CurrentException().name & " " & self:ExceptionCode(CurrentException()));
@@ -640,6 +798,7 @@ newt.theForm := {
 		if samples > 0 then begin
 			rec.frame.count := samples;
 			rec.busy := true;
+			rec.seq := fBlocks;
 			self.fQueued := fQueued + 1;
 			self.fBlocks := fBlocks + 1;
 			fChannel:Schedule(rec.frame);
@@ -647,9 +806,11 @@ newt.theForm := {
 		if not fPlaying and logic:ShouldStart(fQueued, h.startNow, kStartBlocks) then begin
 			fChannel:Start(true);
 			self.fPlaying := true;
+			self.fPlayAt := Ticks();
+			if fVisual then spectrumView:SetupIdle(100);
 		end;
 		if fState <> 'playing then self:SetState('playing, nil)
-		else if fBlocks mod 16 = 0 and fOpen then SetValue(statsView, 'text, self:StatsText());
+		else if fBlocks mod 16 = 0 and fOpen and fPrefs.stats then SetValue(statsView, 'text, self:StatsText());
 		nil;
 	end,
 
@@ -704,6 +865,7 @@ newt.theForm := {
 		local pool := [];
 		for i := 1 to kPoolBlocks do AddArraySlot(pool, self:MakeBlock(fFormat, fGen));
 		self.fPool := pool;
+		if fVisual then fVisual.setup[1] := if fFormat.ima then logic.imaSteps else nil;
 		nil;
 	end,
 
@@ -713,7 +875,7 @@ newt.theForm := {
 		local app := self;
 		local wide := format.bits = 16;
 		local rec := {samples: MakeBinary(format.bytes, 'samples), frame: nil, busy: nil, gen: gen,
-			spec: nil, ep: nil, pcm: nil};
+			seq: 0, spec: nil, ep: nil, pcm: nil};
 		rec.frame := {
 			sndFrameType: 'simpleSound,
 			samples: rec.samples,
@@ -724,6 +886,7 @@ newt.theForm := {
 			start: logic:FirstSample(format),   // past the header
 			count: 0,
 			callback: func(state, result) app:BlockDone(rec, state, result),
+			volume: self:FrameVolume(),
 		};
 		if format.qoa then begin
 			// Decoded into a binary of its own, which is what the frame plays.
@@ -757,6 +920,7 @@ newt.theForm := {
 			try channel:Stop() onexception |evt.ex| do nil;
 			try channel:Close() onexception |evt.ex| do nil;
 		end;
+		if fVolumeDue and fOpen then AddDeferredSend(self, 'SettleVolume, nil);
 		nil;
 	end,
 
@@ -767,9 +931,12 @@ newt.theForm := {
 		if result and result <> 0 then self:Log("Block ended with state " & state & ", result " & result);
 		rec.busy := nil;
 		self.fQueued := fQueued - 1;
+		// The next block starts as this one ends.
+		if state = 0 then self.fPlayAt := Ticks();
 		if fQueued = 0 then begin
 			// The channel has stopped by itself, and wants starting for the next block.
 			self.fPlaying := nil;
+			if fVolumeDue then AddDeferredSend(self, 'SettleVolume, nil);
 			if fEnding then begin
 				if fState = 'playing then self:SetState('ready, nil);
 			end
@@ -818,6 +985,65 @@ newt.theForm := {
 			return self:NetError(result);
 		end;
 		self:SendAcks();
+	end,
+
+	// ---- The spectrum: while sound plays, a picture of it ten times a second
+
+	// When the spectrum's view opens, and again when the screen turns.
+	SizeVisual: func()
+	begin
+		local box := spectrumView:LocalBox();
+		if self:MakeVisual(box.right, box.bottom) and fPlaying then spectrumView:SetupIdle(100);
+		nil;
+	end,
+
+	// A bitmap the size of the spectrum's view, which the package's machine code draws
+	// in, and what that code is told each time.
+	MakeVisual: func(width, height)
+	begin
+		self.fVisual := nil;
+		local at := logic:VisualLayout(width, height);
+		if not at then return nil;
+		local shape := MakeBitmap(width, height, nil);
+		local info := GetShapeInfo(shape);
+		self.fVisual := {
+			shape: shape,
+			// Copied: left to itself a bitmap is laid over what is there, and no bar would come down.
+			drawArgs: [shape, {transferMode: modeCopy}],
+			state: MakeBinary(kVisualStateBytes, 'binary),
+			// As native/spectrum.c lists them.
+			setup: [logic.sines, if fFormat and fFormat.ima then logic.imaSteps else nil, logic.bandEdges,
+				info.bits, info.scanOffset, info.rowBytes, height,
+				at.left, at.pitch, at.bar, at.rows, at.rowPitch, at.seg],
+		};
+		true;
+	end,
+
+	// The spectrum's view, idling: makes a picture and puts it on the screen. Returns
+	// how long to wait for the next, or nil when the sound has stopped and the bars
+	// have fallen. Nothing here makes a new object: there is nothing to sweep up.
+	VisualFrame: func()
+	begin
+		local v := fVisual;
+		if not v or not fOpen then return nil;
+		local playing := fPlaying and fPool and fState = 'playing;
+		// The sound comes first.
+		if playing and not logic:VisualDraws(fQueued, fEnding, kStartBlocks) then return kVisualWait;
+		local began := Ticks();
+		local sound := nil, at := nil;
+		if playing then begin
+			// The block that is playing is the oldest of those queued.
+			local rec := nil;
+			foreach r in fPool do
+				if r.busy and (not rec or r.seq < rec.seq) then rec := r;
+			if rec then at := logic:VisualAt(fFormat, self:InEinstein(), began - fPlayAt, rec.frame.count);
+			if at then sound := if fFormat.qoa then rec.pcm else if fFormat.ima then rec.samples else nil;
+		end;
+		local tallest := logic:nativeSpectrum(sound, if at then at else 0, v.setup, v.state);
+		if not tallest then return nil;
+		spectrumView:DoDrawing('DrawShape, v.drawArgs);
+		if tallest = 0 and not playing then return nil;
+		logic:VisualDelay(Ticks() - began);
 	end,
 
 	// ---- Failures
@@ -909,15 +1135,50 @@ artistView := {
 AddStepForm(newt.theForm, artistView);
 StepDeclare(newt.theForm, artistView, 'artistView);
 
+// The spectrum, in the middle of the screen: all the room between the words and the
+// line of numbers. The app makes the pictures (VisualFrame); this shows the latest.
+spectrumView := {
+	viewClass: clView,
+	viewFlags: vVisible + vClipping,
+	viewFormat: 0,
+	viewBounds: {left: 12, top: 148, right: -12, bottom: -44},
+	viewJustify: vjParentFullH + vjParentFullV,
+	viewSetupDoneScript: func() base:SizeVisual(),
+	viewDrawScript: func()
+	begin
+		if fVisual then :DrawShape(fVisual.shape, fVisual.drawArgs[1]);
+		nil;
+	end,
+	viewIdleScript: func() base:VisualFrame(),
+};
+AddStepForm(newt.theForm, spectrumView);
+StepDeclare(newt.theForm, spectrumView, 'spectrumView);
+
+// In the bar along the bottom, after Menu, leaving the middle of the screen to the spectrum.
 connectControl := {
 	_proto: protoTextButton,
-	viewBounds: {left: 12, top: 152, right: 92, bottom: 168},
+	viewBounds: {left: 84, top: -18, right: 164, bottom: -5},
+	viewJustify: vjParentLeftH + vjParentBottomV + vjCenterH + vjCenterV + oneLineOnly,
 	text: "Connect",
 	viewSetupFormScript: func() self.text := if fWanted then "Disconnect" else "Connect",
 	buttonClickScript: func() base:ConnectButton(),
 };
 AddStepForm(newt.theForm, connectControl);
 StepDeclare(newt.theForm, connectControl, 'connectControl);
+
+// Next to it, the Newton's own volume: the one its Sound preferences show.
+volumeControl := {
+	_proto: protoSlider,
+	viewBounds: {left: 174, top: -16, right: 288, bottom: -7},
+	viewJustify: vjParentLeftH + vjParentBottomV,
+	minValue: 0,
+	maxValue: MPLogic.volumeSteps,
+	viewSetupFormScript: func() self.viewValue := :VolumeNow(),
+	// When the pen lifts.
+	ChangedSlider: func() base:SetVolumeTo(viewValue),
+};
+AddStepForm(newt.theForm, volumeControl);
+StepDeclare(newt.theForm, volumeControl, 'volumeControl);
 
 // Settings and the log, out of the way. A text button that pops the list up itself:
 // protoPopupButton fails with -48411 when tapped, built with this toolkit, and so does
@@ -946,8 +1207,9 @@ AddStepForm(newt.theForm, menuControl);
 statsView := {
 	_proto: protoStaticText,
 	viewFont: simpleFont9,
-	viewBounds: {left: 12, top: 178, right: -12, bottom: 192},
-	viewJustify: vjParentFullH + vjParentTopV + vjLeftH + vjCenterV + oneLineOnly,
+	// Under the spectrum, above the bar.
+	viewBounds: {left: 12, top: -40, right: -12, bottom: -26},
+	viewJustify: vjParentFullH + vjParentBottomV + vjLeftH + vjCenterV + oneLineOnly,
 	text: "",
 	viewSetupFormScript: func() self.text := :StatsText(),
 };
