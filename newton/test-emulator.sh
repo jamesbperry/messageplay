@@ -90,7 +90,7 @@ if await "connected:" "$connections"; then pass "the Connect button"; else fail 
 
 # From Extras, with no address yet: write one in Settings, close the slip, and the app connects.
 "$newton" close > /dev/null 2>&1
-"$newton" ns "begin local p := GetAppPrefs('|MessagePlay:TRH|, {host: \"\", port: 5460, format: 0}); p.host := \"\"; p.port := $port; EntryChangeXmit(p, nil); end"
+"$newton" ns "begin local p := GetAppPrefs('|MessagePlay:TRH|, {host: \"\", port: 5469, format: 0}); p.host := \"\"; p.port := $port; EntryChangeXmit(p, nil); end"
 "$newton" ns "GetRoot().|MessagePlay:TRH|:Open()"
 sleep 2
 "$newton" tap 52 424           # Menu, in the bar along the bottom
@@ -107,5 +107,5 @@ connections=$((connections + 1))
 "$newton" open > /dev/null 2>&1 || true
 if await "connected:" "$connections"; then pass "an address written in Settings"; else fail "an address written in Settings: the app did not connect"; fi
 
-"$newton" bridge 127.0.0.1 5460 0 > /dev/null 2>&1 || true     # as it was
+"$newton" bridge 127.0.0.1 5469 0 > /dev/null 2>&1 || true     # as it was
 if [ "$failed" = 0 ]; then echo "ALL PASSED"; else echo "$failed FAILED. The bridge said:"; cat "$log"; exit 1; fi

@@ -37,8 +37,8 @@ try
 	call Check with ("trimmed", L:Trim(" 10.0. 0.1 "), "10.0.0.1");
 
 	// Ports
-	call Check with ("a port", L:ParsePort("5460"), 5460);
-	call Check with ("a port with a space", L:ParsePort("54 60"), 5460);
+	call Check with ("a port", L:ParsePort("5469"), 5469);
+	call Check with ("a port with a space", L:ParsePort("54 69"), 5469);
 	call Check with ("not a port", L:ParsePort("54a0"), nil);
 	call Check with ("too large a port", L:ParsePort("70000"), nil);
 	call Check with ("no port", L:ParsePort(""), nil);
@@ -175,12 +175,15 @@ try
 	if adpcm then call Check with ("just long enough", L:VisualAt(L.formats[1], nil, 9, 512), 0);
 	call Check with ("pictures with the pool full", L:VisualDraws(5, nil, 5), true);
 	call Check with ("and nearly", L:VisualDraws(3, nil, 5), true);
-	call Check with ("none when the sound is short", L:VisualDraws(2, nil, 5), nil);
+	call Check with ("a few when the sound is short", L:VisualDraws(2, nil, 5), 'few);
+	call Check with ("none on the last block", L:VisualDraws(1, nil, 5), nil);
 	call Check with ("unless it is ending", L:VisualDraws(1, true, 5), true);
-	call Check with ("ten pictures a second", L:VisualDelay(0), 100);
-	call Check with ("still, when a picture is quick", L:VisualDelay(1), 100);
-	call Check with ("fewer when one is slow", L:VisualDelay(6), 400);
-	call Check with ("but some", L:VisualDelay(600), 1000);
+	call Check with ("ten pictures a second", L:VisualDelay(0, nil), 100);
+	call Check with ("still, when a picture is quick", L:VisualDelay(1, nil), 100);
+	call Check with ("fewer when one is slow", L:VisualDelay(6, nil), 400);
+	call Check with ("but some", L:VisualDelay(600, nil), 1000);
+	call Check with ("three a second when few are wanted", L:VisualDelay(1, true), 300);
+	call Check with ("and an eighth of the time", L:VisualDelay(6, true), 800);
 
 	// Errors
 	call Check with ("an error we know", StrPos(L:ErrorText(-16009), "closed", 0) <> nil, true);

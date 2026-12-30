@@ -1,7 +1,7 @@
 # MessagePlay
 
 AirPlay to a Newton: a Python bridge (`bridge/`) that runs shairport-sync and sends sound
-over TCP to a NewtonScript app (`newton/`). README.md says how to run it, PROTOCOL.md what
+over TCP to a NewtonScript app (`newton/`). README.md is the advertisement, MUMBO_JUMBO.md says how to run it, PROTOCOL.md what
 goes over the wire.
 
 ## Working on it

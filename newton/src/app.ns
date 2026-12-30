@@ -9,7 +9,7 @@ kAppLabel := "Message\nPlay";
 
 constant kPrefsSymbol := '|MessagePlay:TRH|;
 constant kPowerSymbol := '|MessagePlay:TRH|;
-constant kDefaultPort := 5460;
+constant kDefaultPort := 5469;
 constant kPoolBlocks := 6;          // blocks of sound held: a little over a second
 constant kStartBlocks := 5;         // queued before the channel is started, unless the
                                     // bridge says not to wait: after running out of
@@ -1028,7 +1028,8 @@ newt.theForm := {
 		if not v or not fOpen then return nil;
 		local playing := fPlaying and fPool and fState = 'playing;
 		// The sound comes first.
-		if playing and not logic:VisualDraws(fQueued, fEnding, kStartBlocks) then return kVisualWait;
+		local draws := if playing then logic:VisualDraws(fQueued, fEnding, kStartBlocks) else true;
+		if not draws then return kVisualWait;
 		local began := Ticks();
 		local sound := nil, at := nil;
 		if playing then begin
@@ -1043,7 +1044,7 @@ newt.theForm := {
 		if not tallest then return nil;
 		spectrumView:DoDrawing('DrawShape, v.drawArgs);
 		if tallest = 0 and not playing then return nil;
-		logic:VisualDelay(Ticks() - began);
+		logic:VisualDelay(Ticks() - began, draws = 'few);
 	end,
 
 	// ---- Failures

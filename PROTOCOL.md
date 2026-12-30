@@ -1,6 +1,6 @@
 # What the bridge and the app say to each other
 
-One TCP connection, opened by the Newton to the bridge (port 5460 unless told otherwise).
+One TCP connection, opened by the Newton to the bridge (port 5469 unless told otherwise).
 Version 2. The bridge serves version 1 as well, which differs only in having no CLOCK
 block.
 

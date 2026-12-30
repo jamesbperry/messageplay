@@ -1013,7 +1013,7 @@ def main():
     parser = argparse.ArgumentParser(description="Sound for a Newton running MessagePlay.")
     parser.add_argument("--name", default="Newton", help="the name in the AirPlay list (default: Newton)")
     parser.add_argument("--host", default="0.0.0.0", help="the address Newtons connect to (default: every one)")
-    parser.add_argument("--port", type=int, default=5460, help="the port Newtons connect to (default: 5460)")
+    parser.add_argument("--port", type=int, default=5469, help="the port Newtons connect to (default: 5469)")
     parser.add_argument("--airplay-port", type=int, default=5055,
                         help="the port the AirPlay receiver uses (default: 5055; macOS keeps 5000 for itself)")
     parser.add_argument("--gain", type=float, default=0.0, help="make the sound louder, in decibels (clips)")

@@ -14,10 +14,10 @@ NEWTON_HOME="${NEWTON_HOME:-$HOME/.newton-dev/messageplay}"
 #: bridge HOST [PORT] [FORMAT]   set the bridge's address (FORMAT 0, 1 or 2) and open the app
 # Writes the app's preferences while it is closed, as its Settings slip would.
 cmd_bridge() {
-    local host="${1:?bin/newton bridge HOST [PORT] [FORMAT]}" port="${2:-5460}" format="${3:-0}"
+    local host="${1:?bin/newton bridge HOST [PORT] [FORMAT]}" port="${2:-5469}" format="${3:-0}"
     case "$host$port$format" in *[!0-9A-Za-z.-]*) die "Not an address, a port and a format." ;; esac
     close_app
-    send "ns begin local p := GetAppPrefs('|$app_symbol|, {host: \"\", port: 5460, format: 0}); p.host := \"$host\"; p.port := $port; p.format := $format; EntryChangeXmit(p, nil); end"
+    send "ns begin local p := GetAppPrefs('|$app_symbol|, {host: \"\", port: 5469, format: 0}); p.host := \"$host\"; p.port := $port; p.format := $format; EntryChangeXmit(p, nil); end"
     open_app
 }
 

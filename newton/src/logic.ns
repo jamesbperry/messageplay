@@ -280,19 +280,26 @@ MPLogic := {
 		if format.ima then (at div 64) * 34 else at * 2;
 	end,
 
-	// The sound comes first. A picture is made only while the app holds nearly all the
-	// sound it means to (queued blocks of the startBlocks it starts with), or the sound
-	// is ending anyway: with less, the Newton is behind and has better things to do.
+	// The sound comes first. Pictures are made freely (true) only while the app holds
+	// nearly all the sound it means to (queued blocks of the startBlocks it starts with),
+	// or the sound is ending anyway. With less, but a block beyond the one playing, a
+	// few are ('few): a stream that starts on its first block fills only as fast as the
+	// network outruns the speaker, which on a MessagePad can be seconds, and a screen
+	// that stood still that long looked broken. With the last block playing, none.
 	VisualDraws: func(queued, ending, startBlocks)
-		if ending or queued >= startBlocks - 2 then true else nil,
+		if ending or queued >= startBlocks - 2 then true
+		else if queued >= 2 then 'few
+		else nil,
 
 	// How long to wait before the next picture, in ms, when the last took ticks to make:
 	// a tenth of a second (Newton OS asks for no less), or enough that pictures take no
-	// more than a quarter of the Newton's time.
-	VisualDelay: func(ticks)
+	// more than a quarter of the Newton's time. When only a few are wanted: three a
+	// second at most, and an eighth of its time.
+	VisualDelay: func(ticks, few)
 	begin
-		local ms := (ticks * 200) div 3;
-		if ms < 100 then 100 else if ms > 1000 then 1000 else ms;
+		local ms := (ticks * (if few then 400 else 200)) div 3;
+		local least := if few then 300 else 100;
+		if ms < least then least else if ms > 1000 then 1000 else ms;
 	end,
 
 	// The codes are those Proxipia met on a MessagePad and in Einstein.
